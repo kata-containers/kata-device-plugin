@@ -1,13 +1,39 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use pcilibs_rs::platform::Topology;
 pub use pcilibs_rs::{IommufdDev, Sysfs, IOMMUFD_VFIO_DIR as VFIO_DIR, SYSFS as SYSFS_ROOT};
 
-/// One advertised device.  It holds the bound functions of one PCI device
-/// in PCI address order.  The kubelet schedules it as one unit.  The shim
-/// injects it as one CDI device.  Functions are never advertised separately.
+/// One advertised device.  It holds bound functions in PCI address order.
+/// The kubelet schedules it as one unit.  The shim injects it as one CDI
+/// device.  A row's [`Unit`] sets its extent: one PCI device, or the whole
+/// NVSwitch fabric of the node.  Functions are never advertised separately.
 /// No consumer can use one function without its siblings.
 pub type Device = Vec<IommufdDev>;
+
+/// How the bound functions of a row are grouped into advertised devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    /// One device per PCI device.  It holds every bound function of that
+    /// PCI device that matches the row.
+    PciDevice,
+    /// One device per node.  It holds every function named by the pcilibs-rs
+    /// topology scan.  It is advertised only when all of them are bound.
+    /// The only consumer is the Service VM.  It needs the whole NVSwitch
+    /// fabric.  The fabric is four switch chips on HGX H100/H200.  It is the
+    /// PFs of the management ConnectX on HGX B200/B300.
+    Fabric,
+}
+
+impl Unit {
+    /// The value of `unit` in the chart's `index.json`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PciDevice => "pci-device",
+            Self::Fabric => "fabric",
+        }
+    }
+}
 
 /// How advertised resource names are derived (--resource-naming flag).
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +81,10 @@ pub struct Resource {
     /// Base class and subclass (upper 16 bits of the 24-bit class code),
     /// e.g. `0x0302` for 3D controller.
     pub class_prefix: u16,
+    /// The extent of one advertised device of this row.  A bound cdev that
+    /// matches a fabric row starts the pcilibs-rs topology scan.  Only the
+    /// scan decides the functions of the fabric.
+    pub unit: Unit,
 }
 
 impl Resource {
@@ -66,31 +96,62 @@ impl Resource {
     }
 }
 
-/// Everything this plugin can advertise, first match wins — put curated
-/// alias rows (exact device id) above their class fallback.  A resource is
-/// advertised iff matching devices are VFIO-bound; supporting a new device
-/// type or alias is one new row, no other code changes.
+/// The resource name of the fabric.  A node has one fabric.  Both fabric
+/// rows use this one name.
+pub const FABRIC: &str = "nvidia.com/nvswitch-fabric";
+
+/// Every resource the plugin can advertise.  The first matching row is
+/// used.  Put curated alias rows (exact device id) above their class
+/// fallback.  A PCI-device resource is advertised when a matching device is
+/// VFIO-bound.  The fabric is advertised when every function named by the
+/// topology scan is VFIO-bound.  A new device type or alias is one new row
+/// and no other code change.
+///
+/// Both fabric rows name [`FABRIC`].  The fabric has one row per PCI
+/// identity.  A fabric row matches every cdev of its vendor and class.  A row
+/// below it with the same vendor and class matches nothing.  The fabric
+/// device holds the functions named by the scan.  That includes a function
+/// that matches no row.
 pub const RESOURCES: &[Resource] = &[
     Resource {
         name: "nvidia.com/gpu",
         vendor: 0x10de,
         device: None,
         class_prefix: 0x0302, // 3D controller
+        unit: Unit::PciDevice,
     },
+    // HGX H100/H200: the NVSwitch chips are PCI bridge functions.  The
+    // Service VM that runs Fabric Manager is given all of them (HGX Shared
+    // NVSwitch guide 19.0, section 3.2.2).  The unit is therefore the fabric.
     Resource {
-        name: "nvidia.com/nvswitch",
+        name: FABRIC,
         vendor: 0x10de,
         device: None,
         class_prefix: 0x0680, // bridge: other
+        unit: Unit::Fabric,
+    },
+    // HGX B200/B300: the NVSwitches "are represented as full and limited
+    // capability PFs under the management Mellanox ConnectX" (section
+    // 3.2.2.2).  Those PFs are the fabric on this platform.  The row
+    // therefore has the same name.  The data-path ConnectX NICs have the
+    // same vendor and class.  The pcilibs-rs topology scan separates them by
+    // the VPD role.
+    Resource {
+        name: FABRIC,
+        vendor: 0x15b3,
+        device: None,
+        class_prefix: 0x0207, // InfiniBand controller
+        unit: Unit::Fabric,
     },
 ];
 
 /// Enumerate all IOMMUFD cdevs and group them into advertised devices by
 /// resource name.  The first matching row is used for each cdev.  A cdev is
-/// in at most one resource.  Within a name the devices are ordered by PCI
+/// in at most one resource.  PCI-device rows order their devices by PCI
 /// address.  That order sets the advertised device IDs and the CDI spec
 /// indices.  A PCI address is the same after a reboot.  A cdev number is
-/// not.  The functions inside a device have the same order.
+/// not.  The functions inside a device have the same order.  The fabric is
+/// one device.  It is advertised complete or not at all.
 pub fn discover(vfio_dir: &Path, sysfs: &Sysfs, naming: Naming) -> BTreeMap<String, Vec<Device>> {
     // The enumerator returns cdev order.  A rebind or a reboot renumbers the
     // cdevs.  The PCI address order of the functions inside a device does
@@ -100,27 +161,100 @@ pub fn discover(vfio_dir: &Path, sysfs: &Sysfs, naming: Naming) -> BTreeMap<Stri
     // Functions of one PCI slot form one device.  ARCHITECTURE.md states that
     // rule.  No row matches a multi-function device today.  The slot order is
     // the device ID order.
-    let mut by_slot: BTreeMap<String, BTreeMap<String, Device>> = BTreeMap::new();
+    let mut pci: BTreeMap<String, BTreeMap<String, Device>> = BTreeMap::new();
+    // The cdevs that match no PCI-device row.  The fabric functions are
+    // selected from these.  Their class is not checked.
+    let mut rest: Vec<IommufdDev> = Vec::new();
+    // The topology scan reads the VPD of every Mellanox function.  Every
+    // discover call with a bound fabric-row cdev runs it.  The callers are
+    // the reconcile loop in main, each ListAndWatch tick and each Allocate.
+    // A node with no such cdev does not run it.
+    let mut scan = false;
     for dev in cdevs {
-        let Some(row) = RESOURCES.iter().find(|r| r.matches(&dev)) else {
-            continue;
-        };
-        let name = match naming {
-            Naming::Alias => row.name.to_owned(),
-            Naming::Sku => sku_name(row, &dev),
-        };
-        let slot = pcilibs_rs::slot(&dev.bdf).to_owned();
-        by_slot
-            .entry(name)
-            .or_default()
-            .entry(slot)
-            .or_default()
-            .push(dev);
+        match RESOURCES.iter().find(|r| r.matches(&dev)) {
+            Some(
+                row @ Resource {
+                    unit: Unit::PciDevice,
+                    ..
+                },
+            ) => {
+                let name = match naming {
+                    Naming::Alias => row.name.to_owned(),
+                    Naming::Sku => sku_name(row, &dev),
+                };
+                let slot = pcilibs_rs::slot(&dev.bdf).to_owned();
+                pci.entry(name)
+                    .or_default()
+                    .entry(slot)
+                    .or_default()
+                    .push(dev);
+            }
+            Some(Resource {
+                unit: Unit::Fabric, ..
+            }) => {
+                scan = true;
+                rest.push(dev);
+            }
+            None => rest.push(dev),
+        }
     }
-    by_slot
-        .into_iter()
+    // A fabric can hold several PCI devices.  The SKU of one function would
+    // be a wrong name for it.  The fabric uses its alias in both naming
+    // modes.
+    let fabric = scan
+        .then(|| fabric(sysfs, rest))
+        .flatten()
+        .map(|device| (FABRIC.to_owned(), vec![device]));
+    pci.into_iter()
         .map(|(name, devices)| (name, devices.into_values().collect()))
+        .chain(fabric)
         .collect()
+}
+
+/// The fabric of the node as one device.  Only the scan selects its
+/// functions.  `None` unless every function named by the scan is in
+/// `cdevs`.  A Service VM with part of a fabric cannot configure it.  The
+/// device plugin API has no way to delay an allocation.
+fn fabric(sysfs: &Sysfs, cdevs: Vec<IommufdDev>) -> Option<Device> {
+    let topology = fabric_topology(sysfs)?;
+    let named: Vec<&str> = topology.fabric().collect();
+    let device: Device = cdevs
+        .into_iter()
+        .filter(|cdev| named.contains(&cdev.bdf.as_str()))
+        .collect();
+    // No named function is bound.  The cdevs that started the scan are then
+    // data-path NICs.  That is not a partial bind.  It is not logged.
+    if device.is_empty() {
+        return None;
+    }
+    if device.len() < named.len() {
+        let missing: Vec<&str> = named
+            .into_iter()
+            .filter(|bdf| !device.iter().any(|cdev| cdev.bdf == *bdf))
+            .collect();
+        tracing::warn!(
+            bound = device.len(),
+            present = device.len() + missing.len(),
+            ?missing,
+            "NVSwitch fabric is not completely bound, advertising none"
+        );
+        return None;
+    }
+    Some(device)
+}
+
+/// The switch chips and NVSwitch management PFs of the node, bound or not.
+/// An unreadable or malformed VPD is a scan error.  A scan error advertises
+/// no fabric in this call.  The poller calls again on the next tick.  NVRC
+/// applies the same rule in the Service VM.
+fn fabric_topology(sysfs: &Sysfs) -> Option<Topology> {
+    match pcilibs_rs::platform::discover_topology(sysfs) {
+        Ok(topology) => Some(topology),
+        Err(e) => {
+            tracing::warn!("NVSwitch fabric scan failed, advertising none: {e}");
+            None
+        }
+    }
 }
 
 /// 10de:2330 → "nvidia.com/GH100_H100_SXM5_80GB"; ids the PCI database does
@@ -177,7 +311,7 @@ fn sanitize(raw: &str) -> String {
 pub(crate) mod testfs {
     use std::path::Path;
 
-    pub use pcilibs_rs::testfs::{add, add_at};
+    pub use pcilibs_rs::testfs::{add, add_at, add_connectx_cdev};
 
     /// An H100 SXM5 80GB: pci-ids 10de:2330, so SKU naming is exercised
     /// against the real database.
@@ -244,7 +378,7 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(nums(&map["nvidia.com/gpu"]), vec![vec![7], vec![42]]);
         assert!(map["nvidia.com/gpu"][0][0].path.ends_with("devices/vfio7"));
-        assert_eq!(nums(&map["nvidia.com/nvswitch"]), vec![vec![9]]);
+        assert_eq!(nums(&map["nvidia.com/nvswitch-fabric"]), vec![vec![9]]);
     }
 
     #[test]
@@ -286,12 +420,14 @@ mod tests {
                 vendor: 0x10de,
                 device: Some(0x2330),
                 class_prefix: 0x0302,
+                unit: Unit::PciDevice,
             },
             Resource {
                 name: "nvidia.com/gpu",
                 vendor: 0x10de,
                 device: None,
                 class_prefix: 0x0302,
+                unit: Unit::PciDevice,
             },
         ];
         let dev_h100 = IommufdDev {
@@ -309,6 +445,165 @@ mod tests {
         let pick = |dev: &IommufdDev| CURATED.iter().find(|r| r.matches(dev)).unwrap().name;
         assert_eq!(pick(&dev_h100), "nvidia.com/h100");
         assert_eq!(pick(&dev_other), "nvidia.com/gpu");
+    }
+
+    #[test]
+    fn b200_fabric_is_the_management_connectx_as_one_device() {
+        // HGX B200/B300.  The two limited PFs have the VPD marker.  The two
+        // full-capability siblings do not.  All four are the fabric.  A GPU
+        // cdev number lies between theirs.  A data-path ConnectX on another
+        // slot has the same vendor and class and no marker.  It must not be
+        // advertised under any resource.
+        let root = TempDir::new().unwrap();
+        let r = root.path();
+        for (n, function, marker) in [(1, 0, true), (3, 1, true), (4, 2, false), (5, 3, false)] {
+            testfs::add_connectx_cdev(r, n, &format!("0000:05:00.{function}"), marker);
+        }
+        testfs::add_gpu(r, 2);
+        testfs::add_connectx_cdev(r, 6, "0000:18:00.0", false);
+
+        let map = discover(r, &Sysfs::new(r), Naming::Alias);
+        assert_eq!(map.len(), 2);
+        assert_eq!(nums(&map["nvidia.com/gpu"]), vec![vec![2]]);
+        assert_eq!(
+            nums(&map["nvidia.com/nvswitch-fabric"]),
+            vec![vec![1, 3, 4, 5]]
+        );
+    }
+
+    #[test]
+    fn fabric_functions_follow_pci_address_not_cdev_number() {
+        let root = TempDir::new().unwrap();
+        let r = root.path();
+        for function in 0..4u32 {
+            let address = format!("0000:05:00.{function}");
+            testfs::add_connectx_cdev(r, 3 - function, &address, function < 2);
+        }
+
+        let map = discover(r, &Sysfs::new(r), Naming::Alias);
+        assert_eq!(nums(&map[FABRIC]), vec![vec![3, 2, 1, 0]]);
+    }
+
+    #[test]
+    fn management_pf_of_another_class_joins_the_fabric() {
+        // The scan names every PF on the management slot.  Two of them have
+        // another class here and match no row.  The fabric must hold them.
+        // Without them the fabric would count as partially bound.
+        let root = TempDir::new().unwrap();
+        let r = root.path();
+        for function in 0..4u32 {
+            let address = format!("0000:05:00.{function}");
+            testfs::add_connectx_cdev(r, function, &address, function < 2);
+            if function >= 2 {
+                let class = Sysfs::new(r).device(&address).unwrap().join("class");
+                std::fs::write(class, "0x020000\n").unwrap();
+            }
+        }
+
+        let map = discover(r, &Sysfs::new(r), Naming::Alias);
+        assert_eq!(nums(&map[FABRIC]), vec![vec![0, 1, 2, 3]]);
+    }
+
+    #[test]
+    fn data_path_connectx_alone_advertises_no_fabric() {
+        // The NIC matches the fabric row and starts the scan.  The scan names
+        // no function.  A fabric with no function is not a device.
+        let root = TempDir::new().unwrap();
+        let r = root.path();
+        testfs::add_connectx_cdev(r, 0, "0000:18:00.0", false);
+
+        assert!(discover(r, &Sysfs::new(r), Naming::Alias).is_empty());
+    }
+
+    #[test]
+    fn h100_fabric_is_the_four_switch_chips_as_one_device() {
+        // Four PCI devices are one fabric.  The Service VM needs all four.
+        // They are one advertised device.
+        let root = TempDir::new().unwrap();
+        let r = root.path();
+        for n in [4u32, 1, 3, 2] {
+            testfs::add_nvswitch(r, n);
+        }
+
+        let map = discover(r, &Sysfs::new(r), Naming::Alias);
+        assert_eq!(
+            nums(&map["nvidia.com/nvswitch-fabric"]),
+            vec![vec![1, 2, 3, 4]]
+        );
+    }
+
+    #[test]
+    fn partially_bound_fabric_is_not_advertised() {
+        // One switch chip is on the bus and has no cdev.  The trusted side
+        // has bound only part of the fabric.  No fabric is advertised.  A
+        // Service VM with part of a fabric cannot configure it.  The GPU is
+        // still advertised.  The fabric is advertised after the last chip is
+        // bound.
+        let root = TempDir::new().unwrap();
+        let r = root.path();
+        testfs::add_gpu(r, 0);
+        for n in 1..=4u32 {
+            testfs::add_nvswitch(r, n);
+        }
+        std::fs::remove_file(r.join("devices/vfio4")).unwrap();
+
+        let map = discover(r, &Sysfs::new(r), Naming::Alias);
+        assert_eq!(map.len(), 1);
+        assert_eq!(nums(&map["nvidia.com/gpu"]), vec![vec![0]]);
+
+        std::fs::write(r.join("devices/vfio4"), b"").unwrap();
+        let map = discover(r, &Sysfs::new(r), Naming::Alias);
+        assert_eq!(
+            nums(&map["nvidia.com/nvswitch-fabric"]),
+            vec![vec![1, 2, 3, 4]]
+        );
+
+        // The management ConnectX has the same rule.  Two of its four PFs
+        // are bound.
+        let root = TempDir::new().unwrap();
+        let r = root.path();
+        for function in 0..4u32 {
+            testfs::add_connectx_cdev(r, function, &format!("0000:05:00.{function}"), function < 2);
+        }
+        for function in 2..4u32 {
+            std::fs::remove_file(r.join(format!("devices/vfio{function}"))).unwrap();
+        }
+        assert!(discover(r, &Sysfs::new(r), Naming::Alias).is_empty());
+    }
+
+    #[test]
+    fn fabric_scan_failure_advertises_no_fabric() {
+        // A directory in place of the vpd attribute fails the read.  An
+        // unreadable sysfs attribute fails the same way.  One failed read
+        // fails the whole scan.  The marked PF and the bound switch chip are
+        // then not advertised.  The GPU is still advertised.
+        let root = TempDir::new().unwrap();
+        let r = root.path();
+        testfs::add_gpu(r, 0);
+        testfs::add_connectx_cdev(r, 1, "0000:05:00.0", true);
+        testfs::add_connectx_cdev(r, 2, "0000:05:00.1", false);
+        testfs::add_nvswitch(r, 3);
+        let vpd = Sysfs::new(r).device("0000:05:00.1").unwrap().join("vpd");
+        std::fs::remove_file(&vpd).unwrap();
+        std::fs::create_dir(vpd).unwrap();
+
+        let map = discover(r, &Sysfs::new(r), Naming::Alias);
+        assert_eq!(map.len(), 1);
+        assert_eq!(nums(&map["nvidia.com/gpu"]), vec![vec![0]]);
+    }
+
+    #[test]
+    fn sku_mode_keeps_the_alias_for_the_fabric() {
+        // A ConnectX SKU would be a wrong name for a fabric.
+        let root = TempDir::new().unwrap();
+        let r = root.path();
+        testfs::add_connectx_cdev(r, 0, "0000:05:00.0", true);
+
+        let map = discover(r, &Sysfs::new(r), Naming::Sku);
+        assert_eq!(
+            map.keys().collect::<Vec<_>>(),
+            ["nvidia.com/nvswitch-fabric"]
+        );
     }
 
     #[test]
@@ -345,6 +640,18 @@ mod tests {
         assert_eq!(sanitize("GB100 [HGX GB200]"), "GB100_HGX_GB200");
         assert_eq!(sanitize("a/b.c  d"), "A_B_C_D");
         assert_eq!(sanitize("  trimmed  "), "TRIMMED");
+    }
+
+    #[test]
+    fn rows_sharing_a_name_share_a_unit() {
+        // discover() keys its result by name.  Two rows with one name and
+        // different units would produce two entries for one key.  The
+        // collect would keep only one of them.
+        for row in RESOURCES {
+            for other in RESOURCES.iter().filter(|r| r.name == row.name) {
+                assert_eq!(row.unit, other.unit, "{}", row.name);
+            }
+        }
     }
 
     #[test]

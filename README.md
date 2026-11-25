@@ -1,9 +1,11 @@
 # kata-device-plugin
 
 A read-only Kubernetes device plugin for GPU passthrough into Kata VMs.
-Its whole interface is `/dev/vfio/devices/vfio*`: whatever the trusted side
-has VFIO-bound gets classified by sysfs PCI identity and advertised to the
-kubelet — nothing is ever bound, configured, or reconfigured by this plugin.
+It has two inputs. The first is the IOMMUFD cdevs under
+`/dev/vfio/devices/`. The second is a read-only sysfs PCI scan that reads
+VPD for the fabric rows. A cdev that the trusted side has VFIO-bound is
+classified by sysfs PCI identity and advertised to the kubelet. The plugin
+never binds, configures, or reconfigures a device.
 
 ## How it works
 
@@ -14,14 +16,32 @@ PCI vendor and class prefix that identify it in `/sys/class/vfio-dev`.
 | Resource | PCI identity |
 | --- | --- |
 | `nvidia.com/gpu` | `0x10de`, class `0x0302xx` (3D controller) |
-| `nvidia.com/nvswitch` | `0x10de`, class `0x0680xx` (bridge: other) |
+| `nvidia.com/nvswitch-fabric` | `0x10de`, class `0x0680xx` (bridge: other), the NVSwitch chips |
+| `nvidia.com/nvswitch-fabric` | `0x15b3`, class `0x0207xx` (InfiniBand controller), NVSwitch management PFs only |
+
+On HGX H100/H200 the NVSwitches are PCI bridge functions. On HGX B200/B300
+they are represented by the PFs of a management ConnectX ([HGX Shared
+NVSwitch guide][hgx-guide], section 3.2.2). Those PFs have the vendor and
+class of the node's data-path ConnectX NICs. A bound cdev that matches a
+fabric row only starts the pcilibs-rs topology scan. The scan decides the
+functions of the fabric. It identifies the management PFs by the VPD role
+in the guide. The fabric is one device on every platform. It holds every
+switch function with one CDI device node each. It is advertised only when
+all of them are VFIO-bound. A Service VM that runs Fabric Manager requests
+`nvidia.com/nvswitch-fabric: 1`. It cannot be given part of a fabric. The
+reasons are in [ARCHITECTURE.md](ARCHITECTURE.md#service-vm).
 
 The chart's generated [`index.json`](deploy/helm/kata-device-plugin/index.json)
-lists those rows for tools that need the resource names and PCI matches.
+lists those rows for tools that need the resource names and PCI matches. It
+has one entry per PCI identity with its `unit`. `nvidia.com/nvswitch-fabric`
+therefore appears twice.
 
-A resource is advertised iff matching devices are VFIO-bound — declared by
-the node, not configured. Supporting a new device type is one table row; no
-other code changes.
+[hgx-guide]: https://docs.nvidia.com/hgx-platforms/shared-nvswitch-gpu-passthrough-virtualization-integration-guide.pdf
+
+A PCI-device resource is advertised when a matching device is VFIO-bound.
+The fabric is advertised when every function named by the topology scan is
+VFIO-bound. Both are declared by the node, not configured. Supporting a new
+device type is one table row and no other code change.
 
 The plugin declares supply only. How devices are consumed, as a whole tray
 (`nvidia.com/gpu: 4` on a GB200 compute tray) or as a subset, is a scheduling
@@ -140,8 +160,9 @@ publishing.
 The DaemonSet mounts three host paths: the kubelet device-plugin socket
 directory, `/dev/vfio` (read-only), and `/var/run/cdi`. It runs as uid 0
 (pinned with `runAsUser: 0`) with every capability dropped and a read-only
-root filesystem — root is required only because the kubelet owns its
-socket directory.
+root filesystem. Root is required for two reasons. The kubelet owns its
+socket directory. PCI VPD identifies the NVSwitch management PFs. It is a
+root-only sysfs attribute.
 
 ## Releasing
 
