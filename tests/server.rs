@@ -15,7 +15,7 @@ use kata_device_plugin::dp::v1beta1::{
 };
 use kata_device_plugin::plugin::DeviceServer;
 use kata_device_plugin::vfio::Naming;
-use pcilibs_rs::testfs::add as add_dev;
+use pcilibs_rs::testfs::{add as add_dev, add_at};
 use pcilibs_rs::Sysfs;
 use tempfile::TempDir;
 use tokio::net::UnixListener;
@@ -502,6 +502,39 @@ async fn same_count_device_swap_refreshes_cdi_spec() {
     let spec = node.spec("kata.nvidia.com-gpu.yaml").unwrap();
     assert!(spec.contains("vfio5"), "spec must point at the new cdev");
     assert!(!spec.contains("vfio0"), "spec must not keep the dead cdev");
+
+    node.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn sibling_function_bound_later_reaches_cdi_spec() {
+    // The device count and the first cdev of the device do not change.  Only
+    // a comparison of every function detects the new sibling.
+    let vfio = TempDir::new().unwrap();
+    add_at(vfio.path(), 0, "0000:01:00.0", 0x10de, 0x2330, 0x030200);
+    let node = Node::start(vfio, &["nvidia.com/gpu"]).await;
+
+    let (mut stream, first) = node.snapshot("kata-gpu.sock").await;
+    assert_eq!(first.devices.len(), 1);
+
+    add_at(
+        node._vfio.path(),
+        1,
+        "0000:01:00.1",
+        0x10de,
+        0x2330,
+        0x030200,
+    );
+
+    let updated = tokio::time::timeout(Duration::from_secs(10), stream.message())
+        .await
+        .expect("timed out waiting for the sibling function update")
+        .unwrap()
+        .expect("stream closed");
+    assert_eq!(updated.devices.len(), 1, "both functions are one device");
+    let spec = node.spec("kata.nvidia.com-gpu.yaml").unwrap();
+    assert!(spec.contains("devices/vfio0"), "{spec}");
+    assert!(spec.contains("devices/vfio1"), "{spec}");
 
     node.shutdown().await;
 }

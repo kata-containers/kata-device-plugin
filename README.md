@@ -30,8 +30,9 @@ aggregates or partitions what the node declares.
 
 For each present resource the plugin:
 
-1. writes a host CDI spec mapping device indices to IOMMUFD cdev paths —
-   `/var/run/cdi/kata.nvidia.com-gpu.yaml` for `nvidia.com/gpu`,
+1. writes a host CDI spec that maps each device index to the IOMMUFD cdev
+   paths of that device, with one node per bound function
+   (`/var/run/cdi/kata.nvidia.com-gpu.yaml` for `nvidia.com/gpu`),
 2. registers with the kubelet over its unix socket and serves the device
    plugin v1beta1 API,
 3. answers `Allocate` with CDI device names (`nvidia.com/gpu=0`) — the

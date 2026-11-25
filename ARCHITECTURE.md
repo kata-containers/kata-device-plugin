@@ -12,7 +12,7 @@ The plugin talks only to the kubelet, over unix sockets. It has no Kubernetes AP
 
 **HGX H100, HGX B200/B300, GB200 NVL72, GB300, Vera Rubin.**
 
-GPUs (and NVSwitches, where the platform has them) are passed through to Kata VMs via VFIO. The plugin enumerates IOMMUFD cdevs under `/dev/vfio/devices/`, classifies each via `/sys/class/vfio-dev/vfioN/device` PCI vendor/class, and advertises each as one device of the matching resource.
+GPUs (and NVSwitches, where the platform has them) are passed through to Kata VMs via VFIO. The plugin enumerates IOMMUFD cdevs under `/dev/vfio/devices/`. It classifies each cdev by the PCI vendor and class under `/sys/class/vfio-dev/vfioN/device`. It groups the cdevs of one PCI device into one advertised device of the matching resource.
 
 ## Out of scope: multi-node NVLink (IMEX)
 
@@ -47,6 +47,8 @@ DRA earns its place when there are real topology constraints — heterogeneous f
 Deciding what an aggregate *is* (a tray, a half-node, the whole node) is consumption policy, and that decision belongs to the layer above. The scheduler is free to consume the declared devices as a whole (`nvidia.com/gpu: 4` on a GB200 compute tray is the whole tray) or as a subset (`nvidia.com/gpu: 2`); the plugin does not pre-empt that choice by bundling devices into units. Whole-node intent is a count plus node labels and taints, expressed in pod specs and placement policy.
 
 The mechanics are secondary: two extended resources over the same hardware also cannot be reconciled (independent scheduler ledgers, no deallocation signal in the device plugin API). Even if they could be, the aggregation decision still would not belong here. If both granularities on one node ever become a hard requirement, that is DRA's partitionable-device model: revisit ADR 1000.
+
+The unit of advertisement is the smallest thing a consumer can take. For GPUs that is the PCI device. A multi-function device is one advertised device. Its CDI entry has every bound function that matches the device's `RESOURCES` row. No consumer can use a function without its siblings. Several PCI devices are never grouped.
 
 ### Why the plugin does not bind VFIO devices
 

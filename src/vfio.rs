@@ -3,6 +3,12 @@ use std::path::Path;
 
 pub use pcilibs_rs::{IommufdDev, Sysfs, IOMMUFD_VFIO_DIR as VFIO_DIR, SYSFS as SYSFS_ROOT};
 
+/// One advertised device.  It holds the bound functions of one PCI device
+/// in PCI address order.  The kubelet schedules it as one unit.  The shim
+/// injects it as one CDI device.  Functions are never advertised separately.
+/// No consumer can use one function without its siblings.
+pub type Device = Vec<IommufdDev>;
+
 /// How advertised resource names are derived (--resource-naming flag).
 #[derive(Clone, Copy, Debug)]
 pub enum Naming {
@@ -51,6 +57,15 @@ pub struct Resource {
     pub class_prefix: u16,
 }
 
+impl Resource {
+    /// A row without a device ID matches every device ID.
+    fn matches(&self, dev: &IommufdDev) -> bool {
+        dev.vendor == self.vendor
+            && dev.class_prefix() == self.class_prefix
+            && self.device.is_none_or(|d| dev.device == d)
+    }
+}
+
 /// Everything this plugin can advertise, first match wins — put curated
 /// alias rows (exact device id) above their class fallback.  A resource is
 /// advertised iff matching devices are VFIO-bound; supporting a new device
@@ -70,31 +85,42 @@ pub const RESOURCES: &[Resource] = &[
     },
 ];
 
-/// Enumerate all IOMMUFD cdevs and group them by advertised resource name.
-/// Rows are first-match-wins per device, so every cdev lands in exactly one
-/// resource; devices within a name keep numeric cdev order, which fixes the
-/// advertised device IDs / CDI spec indices.
-pub fn discover(
-    vfio_dir: &Path,
-    sysfs: &Sysfs,
-    naming: Naming,
-) -> BTreeMap<String, Vec<IommufdDev>> {
-    let mut map: BTreeMap<String, Vec<IommufdDev>> = BTreeMap::new();
-    for dev in pcilibs_rs::enumerate_iommufd(vfio_dir, sysfs) {
-        let Some(row) = RESOURCES.iter().find(|r| {
-            dev.vendor == r.vendor
-                && dev.class_prefix() == r.class_prefix
-                && r.device.is_none_or(|d| dev.device == d)
-        }) else {
+/// Enumerate all IOMMUFD cdevs and group them into advertised devices by
+/// resource name.  The first matching row is used for each cdev.  A cdev is
+/// in at most one resource.  Within a name the devices are ordered by PCI
+/// address.  That order sets the advertised device IDs and the CDI spec
+/// indices.  A PCI address is the same after a reboot.  A cdev number is
+/// not.  The functions inside a device have the same order.
+pub fn discover(vfio_dir: &Path, sysfs: &Sysfs, naming: Naming) -> BTreeMap<String, Vec<Device>> {
+    // The enumerator returns cdev order.  A rebind or a reboot renumbers the
+    // cdevs.  The PCI address order of the functions inside a device does
+    // not change.
+    let mut cdevs = pcilibs_rs::enumerate_iommufd(vfio_dir, sysfs);
+    cdevs.sort_by(|a, b| a.bdf.cmp(&b.bdf));
+    // Functions of one PCI slot form one device.  ARCHITECTURE.md states that
+    // rule.  No row matches a multi-function device today.  The slot order is
+    // the device ID order.
+    let mut by_slot: BTreeMap<String, BTreeMap<String, Device>> = BTreeMap::new();
+    for dev in cdevs {
+        let Some(row) = RESOURCES.iter().find(|r| r.matches(&dev)) else {
             continue;
         };
         let name = match naming {
             Naming::Alias => row.name.to_owned(),
             Naming::Sku => sku_name(row, &dev),
         };
-        map.entry(name).or_default().push(dev);
+        let slot = pcilibs_rs::slot(&dev.bdf).to_owned();
+        by_slot
+            .entry(name)
+            .or_default()
+            .entry(slot)
+            .or_default()
+            .push(dev);
     }
-    map
+    by_slot
+        .into_iter()
+        .map(|(name, devices)| (name, devices.into_values().collect()))
+        .collect()
 }
 
 /// 10de:2330 → "nvidia.com/GH100_H100_SXM5_80GB"; ids the PCI database does
@@ -151,7 +177,7 @@ fn sanitize(raw: &str) -> String {
 pub(crate) mod testfs {
     use std::path::Path;
 
-    pub use pcilibs_rs::testfs::add;
+    pub use pcilibs_rs::testfs::{add, add_at};
 
     /// An H100 SXM5 80GB: pci-ids 10de:2330, so SKU naming is exercised
     /// against the real database.
@@ -169,8 +195,40 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn nums(devs: &[IommufdDev]) -> Vec<u32> {
-        devs.iter().map(|d| d.num).collect()
+    /// Cdev numbers per advertised device.
+    fn nums(devices: &[Device]) -> Vec<Vec<u32>> {
+        devices
+            .iter()
+            .map(|device| device.iter().map(|cdev| cdev.num).collect())
+            .collect()
+    }
+
+    fn add_gpu_at(root: &Path, n: u32, address: &str) {
+        testfs::add_at(root, n, address, 0x10de, 0x2330, 0x030200);
+    }
+
+    #[test]
+    fn functions_of_one_pci_device_are_one_advertised_device() {
+        let root = TempDir::new().unwrap();
+        // The cdev numbers are in the reverse order of the addresses.  Cdev
+        // order would give a different device order and a different function
+        // order.
+        add_gpu_at(root.path(), 2, "0000:41:00.1");
+        add_gpu_at(root.path(), 5, "0000:41:00.0");
+        add_gpu_at(root.path(), 9, "0000:07:00.0");
+
+        let map = discover(root.path(), &Sysfs::new(root.path()), Naming::Alias);
+        assert_eq!(nums(&map["nvidia.com/gpu"]), vec![vec![9], vec![5, 2]]);
+    }
+
+    #[test]
+    fn device_ids_follow_pci_address_not_cdev_number() {
+        let root = TempDir::new().unwrap();
+        add_gpu_at(root.path(), 9, "0000:01:00.0");
+        add_gpu_at(root.path(), 2, "0000:02:00.0");
+
+        let map = discover(root.path(), &Sysfs::new(root.path()), Naming::Alias);
+        assert_eq!(nums(&map["nvidia.com/gpu"]), vec![vec![9], vec![2]]);
     }
 
     #[test]
@@ -184,9 +242,9 @@ mod tests {
 
         let map = discover(root.path(), &Sysfs::new(root.path()), Naming::Alias);
         assert_eq!(map.len(), 2);
-        assert_eq!(nums(&map["nvidia.com/gpu"]), vec![7, 42]);
-        assert!(map["nvidia.com/gpu"][0].path.ends_with("devices/vfio7"));
-        assert_eq!(nums(&map["nvidia.com/nvswitch"]), vec![9]);
+        assert_eq!(nums(&map["nvidia.com/gpu"]), vec![vec![7], vec![42]]);
+        assert!(map["nvidia.com/gpu"][0][0].path.ends_with("devices/vfio7"));
+        assert_eq!(nums(&map["nvidia.com/nvswitch"]), vec![vec![9]]);
     }
 
     #[test]
@@ -205,7 +263,7 @@ mod tests {
             "unexpected SKU name: {name}"
         );
         assert!(!name.contains(['[', ']', ' ']), "unsanitized: {name}");
-        assert_eq!(nums(devs), vec![0, 1]);
+        assert_eq!(nums(devs), vec![vec![0], vec![1]]);
     }
 
     #[test]
@@ -248,17 +306,7 @@ mod tests {
             device: 0x1234,
             ..dev_h100.clone()
         };
-        let pick = |dev: &IommufdDev| {
-            CURATED
-                .iter()
-                .find(|r| {
-                    dev.vendor == r.vendor
-                        && dev.class_prefix() == r.class_prefix
-                        && r.device.is_none_or(|d| dev.device == d)
-                })
-                .unwrap()
-                .name
-        };
+        let pick = |dev: &IommufdDev| CURATED.iter().find(|r| r.matches(dev)).unwrap().name;
         assert_eq!(pick(&dev_h100), "nvidia.com/h100");
         assert_eq!(pick(&dev_other), "nvidia.com/gpu");
     }
