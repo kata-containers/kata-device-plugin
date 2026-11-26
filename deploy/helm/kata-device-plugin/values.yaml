@@ -40,3 +40,13 @@ resourceNaming: alias
 # tracing_subscriber EnvFilter, e.g. "kata_device_plugin=debug".
 # Empty uses the binary's built-in default (kata_device_plugin=info).
 logFilter: ""
+
+# Namespaces whose pods may request nvidia.com/nvswitch-fabric.  The fabric
+# holder decides which GPUs share NVLink and publishes the fabric view, so it
+# must be the Service VM of the fabric owner.  The plugin cannot identify the
+# requester of a device, so a ValidatingAdmissionPolicy (Kubernetes 1.30 or
+# later) denies the request in every other namespace.  An empty list installs
+# no policy.  On an older cluster the chart does not render with a non-empty
+# list.
+fabricOwnerNamespaces:
+  - kata-system

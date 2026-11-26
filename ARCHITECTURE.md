@@ -24,6 +24,12 @@ In shared NVSwitch mode Fabric Manager in the Service VM activates GPU partition
 
 **The view.** The Fabric Manager client in the Service VM publishes the partition lists to the view service of the plugin in one gRPC call. The plugin stores the view on disk next to its token and reads it back after a restart. The next call replaces the view. Only the fabric holder may publish. The fabric's Allocate sets an endpoint and a new token in the environment of the container that receives the fabric, and the listener accepts only that token. The Allocate also deletes the stored view, which listed the partitions of the previous holder. The view is input for scheduling, and Fabric Manager enforces the partitions. A stale view therefore cannot give a pod the GPUs of another partition. A pod scheduled from a stale view can receive GPUs whose fabric is not ready, and CUDA initialization fails in that pod. The client therefore publishes after it changes partitions and then exits, so no connection stays open. The view carries a unit, `partition` or `gpu`, which the fabric owner chooses. The default is `partition`, one schedulable unit per active partition. The unit `gpu` is for an owner who holds the whole node. The plugin does not yet advertise partitions from the view. The schema is the `kata-fabric-api` crate in this repository.
 
+## Who may hold the fabric
+
+The fabric holder decides which GPUs share NVLink and publishes the fabric view. A tenant that holds the fabric can put its own GPUs and the GPUs of other tenants into one partition, which is a data path between tenants. The plugin cannot reject a requester: the kubelet's Allocate names devices, not pods, and the plugin has no API access. A capacity of one does not protect the fabric either, because a pending request of a tenant can be allocated the fabric when the Service VM restarts.
+
+Admission restricts the requesters: the chart ships a `ValidatingAdmissionPolicy` that denies `nvidia.com/nvswitch-fabric` in any pod outside the namespaces in `fabricOwnerNamespaces`. The policy needs Kubernetes 1.30 or later. Tenants have no verbs in the owner namespaces, so a tenant cannot `kubectl exec` into the Service VM. When a node is dedicated to one tenant who runs their own Service VM, the owner namespace is the namespace of that tenant.
+
 ## Out of scope: multi-node NVLink (IMEX)
 
 On GB200 NVL72 / GB300 / Vera Rubin, GPUs across nodes share memory over the NVLink fabric through the IMEX service. None of that concerns this plugin:

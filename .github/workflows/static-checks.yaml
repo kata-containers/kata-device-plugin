@@ -45,6 +45,14 @@ jobs:
           expected=$(jq -r '.image.repository + ":" + .image.defaultTag' "$chart/index.json")
           actual=$(helm template contract-check "$chart" | yq -r 'select(.kind == "DaemonSet") | .spec.template.spec.containers[0].image')
           test "$actual" = "$expected"
+          owner=$(helm template owner-check "$chart" | yq -r 'select(.kind == "ValidatingAdmissionPolicyBinding") | .spec.matchResources.namespaceSelector.matchExpressions[0].values[0]')
+          test "$owner" = kata-system
+          test -z "$(helm template owner-check "$chart" --set fabricOwnerNamespaces=null | yq -r 'select(.kind == "ValidatingAdmissionPolicy") | .kind')"
+          # The policy needs Kubernetes 1.30, so the chart fails to render for
+          # an older cluster unless fabricOwnerNamespaces is empty.
+          old=$(helm template owner-check "$chart" --kube-version 1.29.0 2>&1 || true)
+          grep -q 'needs ValidatingAdmissionPolicy v1' <<<"$old"
+          helm template owner-check "$chart" --kube-version 1.29.0 --set fabricOwnerNamespaces=null >/dev/null
           name() {
             helm template "$1" "$chart" "${@:2}" | yq -r 'select(.kind == "DaemonSet") | .metadata.name'
           }
@@ -69,6 +77,103 @@ jobs:
           test "$(spec '.volumes[] | select(.name == "state") | .hostPath.path')" = "$state"
           host_ip=$(jq -r .fabricView.hostIpEnv "$chart/index.json")
           test "$(spec ".containers[0].env[] | select(.name == \"$host_ip\") | .valueFrom.fieldRef.fieldPath")" = status.hostIP
+
+  # No offline evaluator has the CEL environment of the API server, so this
+  # job submits pods to a cluster to evaluate the CEL of the policy.
+  fabric-owner-policy:
+    name: Fabric owner admission policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+
+      - name: Submit pods to the policy
+        run: |
+          chart=deploy/helm/kata-device-plugin
+          # ValidatingAdmissionPolicy v1 is served from Kubernetes 1.30.
+          test "$(kubectl version -o json | jq -r '.serverVersion.minor' | tr -dc 0-9)" -ge 30
+
+          # Only the policy is applied because admission does not involve the
+          # DaemonSet.
+          helm template policy "$chart" --show-only templates/fabric-owner-policy.yaml | kubectl apply -f -
+          for namespace in kata-system tenant; do
+            kubectl create namespace "$namespace"
+            # Pod admission needs the default service account.
+            timeout 60 bash -c "until kubectl -n $namespace get serviceaccount default >/dev/null 2>&1; do sleep 1; done"
+          done
+
+          fabric=$(jq -r '[.resourceNaming.aliasResources[] | select(.unit == "fabric") | .name] | unique | .[]' "$chart/index.json")
+          holds=$(jq -cn --arg fabric "$fabric" '{limits: {($fabric): "1"}}')
+          other='{"limits":{"cpu":"100m"}}'
+
+          # pod NAMESPACE RESOURCES [INIT_RESOURCES]: the resources of the
+          # container and of an init container, as JSON.  null leaves the
+          # field out, and no third argument means no init container.
+          pod() {
+            jq -n --arg namespace "$1" --argjson main "$2" --argjson init "${3:-false}" '
+              def container($name; $resources):
+                {name: $name, image: "registry.k8s.io/pause:3.10"}
+                + (if $resources == null then {} else {resources: $resources} end);
+              {
+                apiVersion: "v1",
+                kind: "Pod",
+                metadata: {name: "probe", namespace: $namespace},
+                spec: ({containers: [container("main"; $main)]}
+                  + (if $init == false then {} else {initContainers: [container("init"; $init)]} end))
+              }'
+          }
+          admitted() {
+            kubectl apply --dry-run=server -f -
+          }
+          denied() {
+            local out
+            if out=$(kubectl apply --dry-run=server -f - 2>&1); then
+              echo "admitted: $out"
+              return 1
+            fi
+            grep -qF "$fabric may only be requested from a fabric owner namespace" <<<"$out" || {
+              echo "denied for another reason: $out"
+              return 1
+            }
+          }
+
+          # The API server enforces a new binding after a delay.
+          deadline=$((SECONDS + 120))
+          until pod tenant "$holds" | denied >/dev/null; do
+            test "$SECONDS" -lt "$deadline"
+            sleep 2
+          done
+
+          # The fabric owner's namespace may request the fabric.
+          pod kata-system "$holds" | admitted
+          pod kata-system "$other" "$holds" | admitted
+
+          # No other namespace may request it in a container or an init
+          # container.  There is no requests-only pod: the API server copies
+          # limits to requests, and it rejects a pod with the resource only
+          # under requests before admission.
+          pod tenant "$holds" | denied
+          pod tenant "$other" "$holds" | denied
+          pod tenant null "$holds" | denied
+
+          # Pods without the fabric are admitted everywhere.  Each pod omits
+          # a field covered by a has() guard, and because failurePolicy is
+          # Fail an evaluation error would deny it.
+          pod tenant null | admitted
+          pod tenant "$other" | admitted
+          pod tenant null null | admitted
+          pod tenant "$other" "$other" | admitted
+
+          # dyn() exists for the type checker, so a warning here means the
+          # checker no longer accepts the expressions.
+          policy=$(kubectl get validatingadmissionpolicy -l app.kubernetes.io/instance=policy -o name)
+          kubectl wait --for=jsonpath='{.status.observedGeneration}'=1 "$policy" --timeout=60s
+          warnings=$(kubectl get "$policy" -o jsonpath='{.status.typeChecking.expressionWarnings}')
+          echo "type check warnings: ${warnings:-none}"
+          test -z "$warnings"
 
   # Detect if only docs changed - skip CI if so
   changes:
