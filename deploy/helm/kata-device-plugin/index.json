@@ -5,6 +5,7 @@
     "version": "0.2.0-rc.2"
   },
   "fabricView": {
+    "hostIpEnv": "KATA_DEVICE_PLUGIN_HOST_IP",
     "port": 9877,
     "stateDir": "/var/run/kata-device-plugin"
   },

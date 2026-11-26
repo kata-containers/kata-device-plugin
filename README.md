@@ -151,8 +151,8 @@ advertisement while the replacement pods start.
 
 The chart includes `index.json` so consumers can read the resource names,
 supported naming modes, and default chart image from a pinned chart release.
-`fabricView` holds the port and the state directory of the fabric view
-service.
+`fabricView` holds the port, the state directory and the name of the node
+address variable of the fabric view service.
 `aliasResources` lists the fixed names. In `sku` mode, the names come from the
 PCI ID database at runtime and can fall back to an alias when a device ID is
 unknown. The index therefore does not enumerate SKU names. The generated

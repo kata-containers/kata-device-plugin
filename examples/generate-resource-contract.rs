@@ -60,6 +60,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "aliasResources": resources,
         },
         "fabricView": {
+            "hostIpEnv": view::HOST_IP_ENV,
             "port": view::PORT,
             "stateDir": view::STATE_DIR,
         },

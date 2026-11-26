@@ -2,8 +2,8 @@
 //! The plugin stores the last published view.
 //!
 //! Only the holder of `nvidia.com/nvswitch-fabric` may publish.  The plugin
-//! generates a token and stores it on disk, and the listener accepts only the
-//! current token.
+//! generates a token, stores it on disk and passes it to the holder in the
+//! fabric's Allocate.  The listener accepts only the current token.
 //!
 //! One Publish call replaces the view, which is stored on disk next to the
 //! token so that a plugin restart reads both back.  A token rotation deletes
@@ -11,7 +11,7 @@
 //! acceptable.
 
 use std::io::{self, Read};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -39,6 +39,10 @@ const VIEW_FILE: &str = "fabric-view.json";
 /// The port publishers connect to, which the chart exposes on the node.  It
 /// is fixed, as the kubelet socket directory is.
 pub const PORT: u16 = 9877;
+/// The chart sets this variable to the node address from the downward API
+/// (`status.hostIP`), and the plugin passes `http://<ip>:PORT` to the fabric
+/// holder.  Without the variable the holder receives a token and no endpoint.
+pub const HOST_IP_ENV: &str = "KATA_DEVICE_PLUGIN_HOST_IP";
 
 struct State {
     token: String,
@@ -142,6 +146,15 @@ impl View {
         state.current = Some(view);
         Ok(())
     }
+}
+
+/// The publish endpoint of this node, built from the node address.  Fails for
+/// a value that is not an IP address, for example a hostname; the caller logs
+/// the error with the value.
+pub fn endpoint(host_ip: &str) -> Result<String, AddrParseError> {
+    let ip: IpAddr = host_ip.trim().parse()?;
+    // SocketAddr brackets an IPv6 address, as a URL authority requires.
+    Ok(format!("http://{}", SocketAddr::new(ip, PORT)))
 }
 
 fn is_token(s: &str) -> bool {
@@ -376,6 +389,20 @@ mod tests {
         let file = dir.path().join("file");
         std::fs::write(&file, "").unwrap();
         assert!(View::load(&file.join("state")).is_err());
+    }
+
+    #[test]
+    fn the_endpoint_is_a_url_for_either_address_family() {
+        assert_eq!(
+            endpoint("10.0.0.7").unwrap(),
+            format!("http://10.0.0.7:{PORT}")
+        );
+        assert_eq!(
+            endpoint("fd00::7\n").unwrap(),
+            format!("http://[fd00::7]:{PORT}")
+        );
+        assert!(endpoint("").is_err());
+        assert!(endpoint("node-1").is_err());
     }
 
     #[tokio::test]

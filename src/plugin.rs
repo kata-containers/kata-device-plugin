@@ -11,8 +11,14 @@ use tonic::{Request, Response, Status};
 use tower::service_fn;
 use tracing::info;
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use kata_fabric_api::{ENDPOINT_ENV, TOKEN_ENV};
+
 use crate::cdi;
 use crate::vfio::{self, Naming, Sysfs};
+use crate::view::View;
 
 use crate::dp::v1beta1::{
     device_plugin_server::{DevicePlugin, DevicePluginServer},
@@ -42,6 +48,37 @@ fn socket_name(resource_name: &str) -> String {
     format!("kata-{base}.sock")
 }
 
+/// The view and the endpoint for the fabric's Allocate.
+#[derive(Clone)]
+pub struct Publisher {
+    pub view: Arc<View>,
+    /// `http://<node ip>:<port>`, or `None` when the node address is unknown.
+    pub endpoint: Option<String>,
+}
+
+impl Publisher {
+    /// The environment variables for the new holder of the fabric.  The token
+    /// is rotated in this call, so the token of the previous holder stops
+    /// working at the new Allocate.
+    fn env(&self) -> Result<HashMap<String, String>, Status> {
+        let token = self.view.rotate_token().map_err(|e| {
+            Status::unavailable(format!("fabric view token cannot be rotated: {e:#}"))
+        })?;
+        let mut envs = HashMap::from([(TOKEN_ENV.to_owned(), token)]);
+        match &self.endpoint {
+            Some(endpoint) => {
+                envs.insert(ENDPOINT_ENV.to_owned(), endpoint.clone());
+                info!(
+                    endpoint,
+                    "fabric allocated: the holder receives the endpoint and a new token"
+                );
+            }
+            None => info!("fabric allocated: the holder receives a new token and no endpoint"),
+        }
+        Ok(envs)
+    }
+}
+
 /// Single concrete device plugin; tonic requires Clone.  One server per
 /// resolved resource name — a RESOURCES row name in alias mode, a SKU name
 /// like "nvidia.com/GH100_H100_SXM5_80GB" in sku mode.
@@ -55,6 +92,8 @@ pub struct DeviceServer {
     socket_dir: PathBuf,
     cdi_dir: PathBuf,
     endpoint_shutdown: CancellationToken,
+    /// `Some` only on the server of the fabric resource.
+    publisher: Option<Publisher>,
 }
 
 impl DeviceServer {
@@ -74,7 +113,18 @@ impl DeviceServer {
             socket_dir: PathBuf::from(socket_dir),
             cdi_dir: PathBuf::from(cdi_dir),
             endpoint_shutdown: CancellationToken::new(),
+            publisher: None,
         }
+    }
+
+    /// Only the server of a fabric row stores the publisher, so the servers
+    /// of all other resources set no environment variables.
+    pub fn with_publisher(mut self, publisher: &Publisher) -> Self {
+        let fabric = vfio::RESOURCES
+            .iter()
+            .any(|row| row.name == self.name && row.unit == vfio::Unit::Fabric);
+        self.publisher = fabric.then(|| publisher.clone());
+        self
     }
 
     /// This server's devices under the current scan: the discover() group
@@ -366,7 +416,10 @@ impl DevicePlugin for DeviceServer {
                 "CDI registry for {resource_name} is not writable: {e:#}"
             )));
         }
-        let mut responses = Vec::new();
+        // The token rotates only after every ID is checked.  Neither a failed
+        // request nor a request for no device may invalidate the token of the
+        // current holder.
+        let mut allocations = Vec::new();
         for cr in req.into_inner().container_requests {
             let mut cdi_devices = Vec::new();
             for id in cr.devices_i_ds {
@@ -381,13 +434,33 @@ impl DevicePlugin for DeviceServer {
                     name: format!("{resource_name}={id}"),
                 });
             }
-            responses.push(ContainerAllocateResponse {
+            allocations.push(cdi_devices);
+        }
+        let envs = if allocations.iter().all(Vec::is_empty) {
+            HashMap::new()
+        } else {
+            self.publisher
+                .as_ref()
+                .map(Publisher::env)
+                .transpose()?
+                .unwrap_or_default()
+        };
+        // A container without a device is not the fabric holder and must not
+        // receive the token.
+        let container_responses = allocations
+            .into_iter()
+            .map(|cdi_devices| ContainerAllocateResponse {
+                envs: if cdi_devices.is_empty() {
+                    HashMap::new()
+                } else {
+                    envs.clone()
+                },
                 cdi_devices,
                 ..Default::default()
-            });
-        }
+            })
+            .collect();
         Ok(Response::new(AllocateResponse {
-            container_responses: responses,
+            container_responses,
         }))
     }
 

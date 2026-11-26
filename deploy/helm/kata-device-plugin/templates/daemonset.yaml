@@ -45,11 +45,18 @@ spec:
           args:
             - --resource-naming={{ .Values.resourceNaming }}
           {{- end }}
-          {{- with .Values.logFilter }}
           env:
+            # The plugin passes this node address and the fabric view port
+            # below to the fabric holder (see ARCHITECTURE.md, "Fabric
+            # partitions").
+            - name: KATA_DEVICE_PLUGIN_HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            {{- with .Values.logFilter }}
             - name: RUST_LOG
               value: {{ . | quote }}
-          {{- end }}
+            {{- end }}
 
           ports:
             # The Fabric Manager client in the Service VM publishes to the

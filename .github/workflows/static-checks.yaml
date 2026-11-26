@@ -55,9 +55,9 @@ jobs:
           long_name=$(name "$long_release")
           test "${#long_name}" -le 63
           test "${long_name: -1}" != '-'
-          # The chart repeats the port and the state directory of the view
-          # service.  A mismatch disables the service at run time with only
-          # a warning.
+          # The chart repeats the port, the state directory and the node
+          # address variable of the view service.  A mismatch disables the
+          # service at run time with only a warning.
           spec() {
             helm template contract-check "$chart" | yq -r "select(.kind == \"DaemonSet\") | .spec.template.spec | $1"
           }
@@ -67,6 +67,8 @@ jobs:
           test "$(spec '.containers[0].ports[] | select(.name == "fabric-view") | .hostPort')" = "$port"
           test "$(spec '.containers[0].volumeMounts[] | select(.name == "state") | .mountPath')" = "$state"
           test "$(spec '.volumes[] | select(.name == "state") | .hostPath.path')" = "$state"
+          host_ip=$(jq -r .fabricView.hostIpEnv "$chart/index.json")
+          test "$(spec ".containers[0].env[] | select(.name == \"$host_ip\") | .valueFrom.fieldRef.fieldPath")" = status.hostIP
 
   # Detect if only docs changed - skip CI if so
   changes:
