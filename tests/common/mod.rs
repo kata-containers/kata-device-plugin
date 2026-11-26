@@ -1,8 +1,8 @@
-//! Fixtures shared by the integration tests: a mock kubelet and a node of
-//! DeviceServers over a fake /dev/vfio.
+//! Fixtures shared by the integration tests: a mock kubelet, a node of
+//! DeviceServers over a fake /dev/vfio, and a fabric view service.
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,7 +14,11 @@ use kata_device_plugin::dp::v1beta1::{
 };
 use kata_device_plugin::plugin::{DeviceServer, Publisher};
 use kata_device_plugin::vfio::Naming;
-use pcilibs_rs::testfs::add as add_dev;
+use kata_device_plugin::view;
+use kata_fabric_api::grpc::{with_token, FabricViewServiceClient};
+use kata_fabric_api::v1::{self, FabricView};
+use kata_fabric_api::ViewUnit;
+use pcilibs_rs::testfs::{add as add_dev, add_at};
 use tempfile::TempDir;
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -81,6 +85,131 @@ pub async fn unix_client(socket_path: PathBuf) -> DevicePluginClient<Channel> {
     DevicePluginClient::new(channel)
 }
 
+/// A running fabric view service and the publisher for the servers.
+pub struct Published {
+    pub publisher: Publisher,
+    pub stop: CancellationToken,
+    pub state: TempDir,
+    port: u16,
+}
+
+impl Published {
+    /// One Publish call with the current token.
+    pub async fn publish(&self, fabric_view: FabricView) {
+        let channel = Endpoint::from_shared(format!("http://127.0.0.1:{}", self.port))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let token = self.publisher.view.token();
+        FabricViewServiceClient::new(channel)
+            .publish(with_token(Request::new(fabric_view), &token).unwrap())
+            .await
+            .unwrap();
+    }
+}
+
+/// The view service of a node before the first Publish call.  A real node is
+/// in this state from the plugin start until the Service VM publishes.
+pub async fn unpublished(endpoint: Option<&str>) -> Published {
+    let state = TempDir::new().unwrap();
+    let (view, tcp) = view::open(state.path(), 0).await.unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    let stop = CancellationToken::new();
+    tokio::spawn(view::serve(view.clone(), tcp, stop.clone()));
+    Published {
+        publisher: Publisher {
+            view,
+            endpoint: endpoint.map(str::to_owned),
+        },
+        stop,
+        state,
+        port,
+    }
+}
+
+/// A view service with `fabric_view` published.
+pub async fn published(fabric_view: FabricView) -> Published {
+    let owner = unpublished(None).await;
+    owner.publish(fabric_view).await;
+    assert!(
+        owner.publisher.view.current().is_some(),
+        "the published view did not become current"
+    );
+    owner
+}
+
+/// A view with the partitions `(id, active, member physical IDs)`.
+pub fn fabric_view(unit: ViewUnit, partitions: &[(u32, bool, &[u32])]) -> FabricView {
+    FabricView {
+        partitions: Some(v1::PartitionList {
+            version: 1,
+            max_num_partitions: 15,
+            partition_info: partitions
+                .iter()
+                .map(|&(id, active, members)| v1::Partition {
+                    partition_id: id,
+                    is_active: active,
+                    gpu_info: members
+                        .iter()
+                        .map(|&physical_id| v1::PartitionGpu {
+                            physical_id,
+                            ..Default::default()
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }),
+        unsupported: None,
+        unit: unit.into(),
+    }
+}
+
+/// `view` with partition `id` in the unsupported list of Fabric Manager.
+pub fn unsupported(mut view: FabricView, id: u32, members: &[u32]) -> FabricView {
+    view.unsupported = Some(v1::UnsupportedPartitionList {
+        version: 1,
+        partition_info: vec![v1::UnsupportedPartition {
+            partition_id: id,
+            gpu_physical_ids: members.to_vec(),
+        }],
+    });
+    view
+}
+
+/// A GPU as cdev `n` at `address`, with a slot label that names module slot
+/// `module` in the format of DGX firmware.
+pub fn add_labeled_gpu(root: &Path, n: u32, address: &str, module: u8) {
+    let function = add_at(root, n, address, 0x10de, 0x2330, 0x030200);
+    std::fs::write(function.join("label"), format!("GPU{n}, SMX{module}\n")).unwrap();
+}
+
+/// GPUs 5 to 8 of a DGX NVL8 as cdevs 0 to 3.  The module slot of a GPU is
+/// its physical ID in Fabric Manager.  Cdev order, address order and module
+/// order all differ.
+pub fn four_labeled_gpus(root: &Path) {
+    for (n, address, module) in [
+        (0, "0000:1a:00.0", 7),
+        (1, "0000:3c:00.0", 6),
+        (2, "0000:62:00.0", 8),
+        (3, "0000:73:00.0", 5),
+    ] {
+        add_labeled_gpu(root, n, address, module);
+    }
+}
+
+/// The two pairs of the DGX table over [`four_labeled_gpus`], both active.
+/// Partition 6 is GPUs 5 and 6 (cdevs 3 and 1), and partition 7 is GPUs 7
+/// and 8 (cdevs 0 and 2).
+pub const PAIRS: &[(u32, bool, &[u32])] = &[(6, true, &[5, 6]), (7, true, &[7, 8])];
+
+/// The fabric of an HGX H100 as cdevs 4 to 7: four bound switch chips.
+pub fn add_four_switches(root: &Path) {
+    for n in 4..8 {
+        add_dev(root, n, 0x10de, 0x22a3, 0x068000);
+    }
+}
+
 /// Mock kubelet plus one running DeviceServer per resource name.
 pub struct Node {
     // Keeps the fake /dev/vfio alive for the servers' lifetime.
@@ -98,7 +227,8 @@ impl Node {
         Self::start_with(vfio, resources, Naming::Alias, None).await
     }
 
-    /// Every server is given `publisher`, but only the fabric's server keeps it.
+    /// Every server is given `publisher` and reads its view, but only the
+    /// fabric's server keeps the publisher.
     pub async fn start_with(
         vfio: TempDir,
         resources: &[&str],

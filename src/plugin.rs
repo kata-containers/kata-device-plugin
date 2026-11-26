@@ -17,7 +17,7 @@ use std::sync::Arc;
 use kata_fabric_api::{ENDPOINT_ENV, TOKEN_ENV};
 
 use crate::cdi;
-use crate::vfio::{self, Naming, Sysfs};
+use crate::vfio::{self, Health, Naming, Sysfs};
 use crate::view::View;
 
 use crate::dp::v1beta1::{
@@ -94,6 +94,12 @@ pub struct DeviceServer {
     endpoint_shutdown: CancellationToken,
     /// `Some` only on the server of the fabric resource.
     publisher: Option<Publisher>,
+    /// The view selects the unit of the GPUs, so every server reads it.
+    view: Option<Arc<View>>,
+    /// The poller and Allocate both write the CDI spec.  The lock covers the
+    /// enumeration and the write, so a write from an older enumeration cannot
+    /// land after a newer one.
+    cdi_write: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DeviceServer {
@@ -114,12 +120,16 @@ impl DeviceServer {
             cdi_dir: PathBuf::from(cdi_dir),
             endpoint_shutdown: CancellationToken::new(),
             publisher: None,
+            view: None,
+            cdi_write: Arc::default(),
         }
     }
 
-    /// Only the server of a fabric row stores the publisher, so the servers
-    /// of all other resources set no environment variables.
+    /// Every server stores the view.  Only the server of a fabric row stores
+    /// the publisher, so the servers of all other resources set no
+    /// environment variables.
     pub fn with_publisher(mut self, publisher: &Publisher) -> Self {
+        self.view = Some(publisher.view.clone());
         let fabric = vfio::RESOURCES
             .iter()
             .any(|row| row.name == self.name && row.unit == vfio::Unit::Fabric);
@@ -130,7 +140,8 @@ impl DeviceServer {
     /// This server's devices under the current scan: the discover() group
     /// matching our resolved name.
     fn my_devices(&self) -> vfio::Devices {
-        vfio::discover(&self.device_dir, &self.sysfs, self.naming)
+        let view = self.view.as_ref().and_then(|view| view.current());
+        vfio::discover(&self.device_dir, &self.sysfs, self.naming, view.as_ref())
             .remove(&self.name)
             .unwrap_or_default()
     }
@@ -236,26 +247,51 @@ impl DeviceServer {
         }
     }
 
-    /// Write the CDI spec for `devices`, or remove it when there are none.
+    /// Write the CDI spec of the allocatable devices, or remove it when there
+    /// are none, and return the devices the spec reflects.  The enumeration
+    /// and the write run under one lock, so the spec on disk reflects the
+    /// latest enumeration even when the poller and Allocate write at once.
     /// The filesystem calls block, so they run off the async workers.  On a
     /// failure the poller retries on the next tick and Allocate fails the RPC.
-    async fn sync_cdi_spec(&self, devices: &vfio::Devices) -> anyhow::Result<()> {
+    async fn sync_cdi_spec(&self) -> anyhow::Result<vfio::Devices> {
+        let _write = self.cdi_write.lock().await;
+        let devices = vfio::allocatable(self.my_devices());
         if devices.is_empty() {
             let cdi_file = cdi::spec_path(&self.cdi_dir, &self.name);
             match tokio::fs::remove_file(&cdi_file).await {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e).with_context(|| format!("remove {}", cdi_file.display())),
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("remove {}", cdi_file.display()));
+                }
             }
         } else {
             let name = self.name.clone();
-            let devices = devices.clone();
+            let written = devices.clone();
             let dir = self.cdi_dir.clone();
-            tokio::task::spawn_blocking(move || cdi::write_cdi_spec(&name, &devices, &dir))
+            tokio::task::spawn_blocking(move || cdi::write_cdi_spec(&name, &written, &dir))
                 .await
-                .context("CDI spec write task")?
+                .context("CDI spec write task")??;
         }
+        Ok(devices)
     }
+}
+
+/// What the poller compares between two ticks: the ID, the cdev numbers and
+/// the health of every device.  The ID is a PCI slot or a partition ID.  A
+/// rebind keeps the ID and changes the cdev numbers (vfio7 gone, vfio9 new),
+/// so the CDI spec must be rewritten.  A cdev number reused at another slot
+/// changes the ID, so the kubelet list must be resent.  A partition that
+/// Fabric Manager stops supporting keeps its ID and its cdevs, and only its
+/// health changes.
+fn poll_key(devices: &vfio::Devices) -> Vec<(String, Vec<u32>, Health)> {
+    devices
+        .iter()
+        .map(|(id, device)| {
+            let nums = device.functions.iter().map(|cdev| cdev.num).collect();
+            (id.clone(), nums, device.health)
+        })
+        .collect()
 }
 
 // Include ctime so rapid unlink/rebind cycles cannot hide inode reuse.
@@ -322,8 +358,8 @@ impl DevicePlugin for DeviceServer {
             // must retry next tick without re-sending an identical device
             // list every 5s (kubelet churn); a device change must reach the
             // kubelet even while the CDI registry is briefly unwritable.
-            let mut sent: Option<Vec<(String, Vec<u32>)>> = None;
-            let mut synced: Option<Vec<(String, Vec<u32>)>> = None;
+            let mut sent: Option<Vec<(String, Vec<u32>, Health)>> = None;
+            let mut synced: Option<Vec<(String, Vec<u32>, Health)>> = None;
             loop {
                 // Exit when the kubelet drops the stream, even if the device
                 // set never changes again — otherwise this task would poll
@@ -333,21 +369,13 @@ impl DevicePlugin for DeviceServer {
                 }
 
                 let devices = server.my_devices();
-                // A rebind keeps the ID of a device and changes its cdev numbers, so
-                // the CDI spec must be rewritten.  A cdev number reused at another
-                // slot changes the ID, so the kubelet list must be resent.  The key
-                // holds both.
-                let key: Vec<(String, Vec<u32>)> = devices
-                    .iter()
-                    .map(|(id, device)| {
-                        let nums = device.iter().map(|cdev| cdev.num).collect();
-                        (id.clone(), nums)
-                    })
-                    .collect();
-
-                if Some(&key) != synced.as_ref() {
-                    match server.sync_cdi_spec(&devices).await {
-                        Ok(()) => synced = Some(key.clone()),
+                let key = poll_key(&devices);
+                let allocatable = vfio::allocatable(devices);
+                // The spec key is computed from the map that was written, so
+                // the spec and its key cannot differ.
+                if Some(&poll_key(&allocatable)) != synced.as_ref() {
+                    match server.sync_cdi_spec().await {
+                        Ok(written) => synced = Some(poll_key(&written)),
                         Err(e) => tracing::warn!("CDI spec sync failed, retrying: {e:#}"),
                     }
                 }
@@ -355,14 +383,15 @@ impl DevicePlugin for DeviceServer {
                 if Some(&key) != sent.as_ref() {
                     info!(
                         count = key.len(),
+                        unhealthy = key.len() - allocatable.len(),
                         resource = %server.name,
                         "device list changed"
                     );
-                    let devices = devices
-                        .into_keys()
-                        .map(|id| Device {
-                            id,
-                            health: "Healthy".to_owned(),
+                    let devices = key
+                        .iter()
+                        .map(|(id, _, health)| Device {
+                            id: id.clone(),
+                            health: health.as_str().to_owned(),
                             topology: None,
                         })
                         .collect();
@@ -406,16 +435,16 @@ impl DevicePlugin for DeviceServer {
         // The device set can shrink between scheduling and Allocate.  Check
         // the requested IDs against a fresh enumeration so a stale ID fails
         // loudly here instead of as an unresolvable CDI name in the shim.
-        let devices = self.my_devices();
         // The names below only work if the shim can resolve them at
-        // SandboxCreate.  Sync the spec from the very enumeration we validate
-        // against; if the CDI registry can't be written, fail the RPC now
-        // instead of succeeding and producing an opaque runtime failure.
-        if let Err(e) = self.sync_cdi_spec(&devices).await {
-            return Err(Status::unavailable(format!(
+        // SandboxCreate, so the spec is synced from the very enumeration the
+        // IDs are checked against.  If the CDI registry can't be written, the
+        // RPC fails now instead of succeeding and producing an opaque runtime
+        // failure.
+        let devices = self.sync_cdi_spec().await.map_err(|e| {
+            Status::unavailable(format!(
                 "CDI registry for {resource_name} is not writable: {e:#}"
-            )));
-        }
+            ))
+        })?;
         // The token rotates only after every ID is checked.  Neither a failed
         // request nor a request for no device may invalidate the token of the
         // current holder.
@@ -425,8 +454,8 @@ impl DevicePlugin for DeviceServer {
             for id in cr.devices_i_ds {
                 if !devices.contains_key(&id) {
                     return Err(Status::not_found(format!(
-                        "device {id} of {resource_name} is no longer present \
-                         ({} devices bound)",
+                        "device {id} of {resource_name} is not allocatable \
+                         ({} healthy devices bound)",
                         devices.len()
                     )));
                 }
