@@ -14,15 +14,14 @@ pub fn spec_path(cdi_dir: &Path, resource_name: &str) -> PathBuf {
     cdi_dir.join(format!("kata.{}.yaml", resource_name.replace('/', "-")))
 }
 
-/// Write the host CDI spec mapping index `i` → `devices[i]` — the same IDs
-/// the plugin advertises.  Kata's shim reads this registry at SandboxCreate
-/// to resolve `nvidia.com/gpu=0` → `/dev/vfio/devices/vfio<N>` for VFIO
-/// passthrough into the hypervisor.  Every function of a device is one
-/// device node.  A device is one PCI device or the NVSwitch fabric of the
-/// node.  The CDI `kind` is the extended-resource name itself.
+/// Write the host CDI spec: one CDI device per advertised device, named by
+/// its ID, with one device node per function.  The Kata shim reads the spec
+/// at SandboxCreate to resolve `nvidia.com/gpu=0000:1a:00` to the
+/// `/dev/vfio/devices/vfio<N>` paths of that device.  The CDI `kind` is the
+/// extended-resource name.
 pub fn write_cdi_spec(
     resource_name: &str,
-    devices: &[vfio::Device],
+    devices: &vfio::Devices,
     cdi_dir: &Path,
 ) -> anyhow::Result<()> {
     if devices.is_empty() {
@@ -38,12 +37,12 @@ pub fn write_cdi_spec(
         kind: resource_name.to_owned(),
         devices: devices
             .iter()
-            .enumerate()
-            .map(|(idx, dev)| Device {
-                name: idx.to_string(),
+            .map(|(id, device)| Device {
+                name: id.clone(),
                 container_edits: ContainerEdits {
                     device_nodes: Some(
-                        dev.iter()
+                        device
+                            .iter()
                             .map(|function| DeviceNode {
                                 path: function.path.to_string_lossy().into_owned(),
                                 r#type: Some("c".to_owned()),
@@ -94,7 +93,7 @@ mod tests {
     use crate::vfio::{self, testfs, Naming, Sysfs};
     use tempfile::TempDir;
 
-    fn gpu_devs(root: &TempDir, nums: &[u32]) -> Vec<vfio::Device> {
+    fn gpu_devs(root: &TempDir, nums: &[u32]) -> vfio::Devices {
         for n in nums {
             testfs::add_gpu(root.path(), *n);
         }
@@ -121,7 +120,7 @@ mod tests {
         assert_eq!(spec.kind, "nvidia.com/gpu");
         assert_eq!(spec.devices.len(), 2);
         for (idx, device) in spec.devices.iter().enumerate() {
-            assert_eq!(device.name, idx.to_string());
+            assert_eq!(device.name, format!("0000:{:02x}:00", idx + 8));
             assert_eq!(
                 yaml["devices"][idx]["name"].as_str(),
                 Some(device.name.as_str())
@@ -138,8 +137,9 @@ mod tests {
     }
 
     #[test]
-    fn indices_are_sequential_regardless_of_vfio_numbers() {
-        // vfio numbers can be sparse; CDI indices must be 0, 1, 2, ...
+    fn names_are_slots_in_slot_order_for_sparse_unordered_vfio_numbers() {
+        // The vfio numbers are sparse and out of order.  The names are the
+        // slots in sorted order.
         let root = TempDir::new().unwrap();
         let cdi_dir = TempDir::new().unwrap();
 
@@ -156,7 +156,7 @@ mod tests {
         assert_eq!(spec.devices.len(), 3);
         for (idx, num) in [7, 42, 100].iter().enumerate() {
             let device = &spec.devices[idx];
-            assert_eq!(device.name, idx.to_string());
+            assert_eq!(device.name, format!("0000:{num:02x}:00"));
             let nodes = device.container_edits.device_nodes.as_ref().unwrap();
             assert_eq!(
                 Path::new(&nodes[0].path),
@@ -169,7 +169,7 @@ mod tests {
     fn no_devices_skips_write() {
         let cdi_dir = TempDir::new().unwrap();
 
-        write_cdi_spec("nvidia.com/gpu", &[], cdi_dir.path()).unwrap();
+        write_cdi_spec("nvidia.com/gpu", &vfio::Devices::new(), cdi_dir.path()).unwrap();
 
         assert!(
             !cdi_dir.path().join("kata.nvidia.com-gpu.yaml").exists(),
@@ -222,7 +222,7 @@ mod tests {
         let spec: Spec = serde_saphyr::from_str(&contents).unwrap();
         validate_spec(&spec).unwrap();
         assert_eq!(spec.devices.len(), 1);
-        assert_eq!(spec.devices[0].name, "0");
+        assert_eq!(spec.devices[0].name, "0000:05:00");
         let nodes = spec.devices[0]
             .container_edits
             .device_nodes
