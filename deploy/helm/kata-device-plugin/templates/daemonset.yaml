@@ -51,11 +51,22 @@ spec:
               value: {{ . | quote }}
           {{- end }}
 
+          ports:
+            # The Fabric Manager client in the Service VM publishes to the
+            # node address on this port.  A hostPort opens it on every node
+            # address, so no Service is needed.  The token is the only access
+            # control.
+            - name: fabric-view
+              containerPort: 9877
+              hostPort: 9877
+              protocol: TCP
+
           # No privileged flag, no added capabilities — ADR 10000.
           securityContext:
             allowPrivilegeEscalation: false
-            # All writes go to hostPath mounts (CDI specs, kubelet socket),
-            # which readOnlyRootFilesystem does not affect.
+            # All writes go to hostPath mounts (CDI specs, kubelet socket,
+            # the plugin's state), which readOnlyRootFilesystem does not
+            # affect.
             readOnlyRootFilesystem: true
             runAsUser: 0                    # kubelet socket ownership requires uid 0
             runAsNonRoot: false
@@ -72,6 +83,10 @@ spec:
               readOnly: true
             - name: cdi
               mountPath: /var/run/cdi
+            # The fabric view token and the last view, which the plugin reads
+            # back after a pod restart.
+            - name: state
+              mountPath: /var/run/kata-device-plugin
 
           {{- with .Values.resources }}
           resources:
@@ -90,4 +105,8 @@ spec:
         - name: cdi
           hostPath:
             path: /var/run/cdi
+            type: DirectoryOrCreate
+        - name: state
+          hostPath:
+            path: /var/run/kata-device-plugin
             type: DirectoryOrCreate

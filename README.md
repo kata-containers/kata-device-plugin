@@ -88,7 +88,9 @@ make image   # container image (bakes the git commit into the startup log)
 The test suite mocks VFIO with temp directories (fake cdevs + sysfs
 identities) and runs a mock kubelet on unix sockets that probes the plugin
 endpoint exactly like the real device manager — so registration ordering,
-stream lifecycle, and CDI output are all covered without hardware.
+stream lifecycle, and CDI output are all covered without hardware. The
+fabric view service has its own tests in `src/view.rs`, which publish over
+TCP with and without the token.
 
 ## Deploying
 
@@ -149,13 +151,16 @@ advertisement while the replacement pods start.
 
 The chart includes `index.json` so consumers can read the resource names,
 supported naming modes, and default chart image from a pinned chart release.
+`fabricView` holds the port and the state directory of the fabric view
+service.
 `aliasResources` lists the fixed names. In `sku` mode, the names come from the
 PCI ID database at runtime and can fall back to an alias when a device ID is
 unknown. The index therefore does not enumerate SKU names. The generated
 `values.schema.json` checks `resourceNaming` when Helm reads the chart.
 
-Both files are generated from the Rust resource table and the chart metadata.
-After changing either source, run:
+Both files are generated from the Rust resource table, the constants of the
+fabric view service and the chart metadata. After changing one of the
+sources, run:
 
 ```sh
 cargo run --locked --example generate-resource-contract
@@ -165,8 +170,13 @@ The Static checks workflow runs this command on every pull request and fails
 if the committed files differ. The Release workflow checks them again before
 publishing.
 
-The DaemonSet mounts three host paths: the kubelet device-plugin socket
-directory, `/dev/vfio` (read-only), and `/var/run/cdi`. It runs as uid 0
+The DaemonSet mounts four host paths: the kubelet device-plugin socket
+directory, `/dev/vfio` (read-only), `/var/run/cdi`, and
+`/var/run/kata-device-plugin` for the fabric view token and the last view. It
+exposes one hostPort, 9877, for the fabric view service, to which the Fabric
+Manager client in the Service VM publishes. The port is open on every node
+address, but a publish call needs the token (see ARCHITECTURE.md, "Fabric
+partitions"). It runs as uid 0
 (pinned with `runAsUser: 0`) with every capability dropped and a read-only
 root filesystem. Root is required for two reasons. The kubelet owns its
 socket directory. PCI VPD identifies the NVSwitch management PFs. It is a

@@ -14,7 +14,7 @@ clippy:
 fmt:
 	cargo fmt --all --check
 
-# Unit tests only (no sockets, no gRPC) — fast, no setup needed.
+# In-crate tests of every workspace member, which need no setup.
 test-unit:
 	cargo test --workspace --lib
 

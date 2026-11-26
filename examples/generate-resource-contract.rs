@@ -1,4 +1,5 @@
 use kata_device_plugin::vfio::{Naming, RESOURCES};
+use kata_device_plugin::view;
 use serde_json::{json, Value};
 use std::error::Error;
 use std::fs;
@@ -57,6 +58,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             "default": default_naming,
             "modes": modes,
             "aliasResources": resources,
+        },
+        "fabricView": {
+            "port": view::PORT,
+            "stateDir": view::STATE_DIR,
         },
     });
     let schema = json!({

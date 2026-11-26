@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use kata_device_plugin::{plugin, vfio};
+use kata_device_plugin::{plugin, vfio, view};
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -82,6 +82,21 @@ async fn main() -> anyhow::Result<()> {
 
     let running: Arc<Mutex<HashSet<String>>> = Arc::default();
     let mut tasks = Vec::new();
+
+    // A GPU-only node does not need the fabric view service, so a failed
+    // state directory or listener is not fatal and the device servers below
+    // still run.
+    match view::open(Path::new(view::STATE_DIR), view::PORT).await {
+        Ok((view, tcp)) => {
+            let token = shutdown.clone();
+            tasks.push(tokio::spawn(async move {
+                if let Err(e) = view::serve(view, tcp, token).await {
+                    tracing::warn!("fabric view service: {e:#}");
+                }
+            }));
+        }
+        Err(e) => tracing::warn!("fabric view service disabled: {e:#}"),
+    }
 
     // Reconcile loop: spawn a server for every name that should exist but
     // has none running.  Alias row names are always desired so the kubelet
