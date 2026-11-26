@@ -269,10 +269,9 @@ mod tests {
 
     use std::time::Duration;
 
-    use kata_fabric_api::grpc::{with_token, FabricViewServiceClient};
-    use kata_fabric_api::v1;
+    use kata_fabric_api::grpc::{PublishError, Target};
+    use kata_fabric_api::{v1, TOKEN_METADATA_KEY};
     use tempfile::TempDir;
-    use tonic::transport::{Channel, Endpoint};
     use tonic::Code;
 
     fn view(unit: ViewUnit, active: &[u32]) -> FabricView {
@@ -317,24 +316,14 @@ mod tests {
         }
     }
 
-    async fn channel(port: u16) -> Channel {
-        Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap()
-    }
-
-    /// One Publish call, as the fabric holder makes it.
-    async fn publish(node: &Node, token: Option<&str>, view: FabricView) -> Result<(), Status> {
-        let mut request = Request::new(view);
-        if let Some(token) = token {
-            request = with_token(request, token).unwrap();
+    /// One Publish call with the client the fabric holder runs.
+    async fn publish(node: &Node, token: &str, view: FabricView) -> Result<(), Status> {
+        let target = Target::new(&format!("http://127.0.0.1:{}", node.port), token).unwrap();
+        match target.publish(view).await {
+            Ok(()) => Ok(()),
+            Err(PublishError::Status(status)) => Err(status),
+            Err(e) => panic!("the view service was not reached: {e}"),
         }
-        FabricViewServiceClient::new(channel(node.port).await)
-            .publish(request)
-            .await
-            .map(drop)
     }
 
     #[test]
@@ -406,20 +395,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreachable_endpoint_is_an_error() {
+        // The listener is bound and dropped, so the port refuses the
+        // connection.
+        let closed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let target = Target::new(&format!("http://127.0.0.1:{port}"), "t").unwrap();
+        let unreachable = target.publish(FabricView::default()).await.unwrap_err();
+        assert!(
+            matches!(unreachable, PublishError::Transport(_)),
+            "{unreachable}"
+        );
+    }
+
+    #[tokio::test]
     async fn only_the_current_token_publishes() {
         let node = node().await;
-        let wrong = publish(&node, Some("wrong"), view(ViewUnit::Partition, &[4])).await;
+        let wrong = publish(&node, "wrong", view(ViewUnit::Partition, &[4])).await;
         assert_eq!(wrong.unwrap_err().code(), Code::Unauthenticated);
-        let none = publish(&node, None, view(ViewUnit::Partition, &[4])).await;
+        let none = node
+            .view
+            .publish(&MetadataMap::new(), view(ViewUnit::Partition, &[4]));
         assert_eq!(none.unwrap_err().code(), Code::Unauthenticated);
         assert_eq!(node.view.current(), None);
 
         let token = node.view.token();
-        publish(&node, Some(&token), view(ViewUnit::Partition, &[4]))
+        publish(&node, &token, view(ViewUnit::Partition, &[4]))
             .await
             .unwrap();
         assert_eq!(node.view.current(), Some(view(ViewUnit::Partition, &[4])));
-        publish(&node, Some(&token), view(ViewUnit::Gpu, &[2, 3]))
+        publish(&node, &token, view(ViewUnit::Gpu, &[2, 3]))
             .await
             .unwrap();
         assert_eq!(node.view.current(), Some(view(ViewUnit::Gpu, &[2, 3])));
@@ -428,9 +434,9 @@ mod tests {
         // publishes.
         let rotated = node.view.rotate_token().unwrap();
         assert_eq!(node.view.current(), None);
-        let stale = publish(&node, Some(&token), view(ViewUnit::Partition, &[4])).await;
+        let stale = publish(&node, &token, view(ViewUnit::Partition, &[4])).await;
         assert_eq!(stale.unwrap_err().code(), Code::Unauthenticated);
-        publish(&node, Some(&rotated), view(ViewUnit::Partition, &[5]))
+        publish(&node, &rotated, view(ViewUnit::Partition, &[5]))
             .await
             .unwrap();
         assert_eq!(node.view.current(), Some(view(ViewUnit::Partition, &[5])));
@@ -441,7 +447,7 @@ mod tests {
     async fn a_restart_reads_the_view_back_and_a_rotation_deletes_it() {
         let node = node().await;
         let token = node.view.token();
-        publish(&node, Some(&token), view(ViewUnit::Partition, &[1]))
+        publish(&node, &token, view(ViewUnit::Partition, &[1]))
             .await
             .unwrap();
         let file = node.dir.path().join(VIEW_FILE);
@@ -468,10 +474,9 @@ mod tests {
 
     /// The request metadata a publisher with `token` sends.
     fn metadata(token: &str) -> MetadataMap {
-        with_token(Request::new(()), token)
-            .unwrap()
-            .metadata()
-            .clone()
+        let mut metadata = MetadataMap::new();
+        metadata.insert(TOKEN_METADATA_KEY, token.parse().unwrap());
+        metadata
     }
 
     #[tokio::test]
@@ -491,13 +496,13 @@ mod tests {
         let node = node().await;
         let token = node.view.token();
         let kept = view(ViewUnit::Gpu, &[1]);
-        publish(&node, Some(&token), kept.clone()).await.unwrap();
+        publish(&node, &token, kept.clone()).await.unwrap();
         let file = node.dir.path().join(VIEW_FILE);
         let on_disk = std::fs::read(&file).unwrap();
 
         let mut unknown = view(ViewUnit::Partition, &[2]);
         unknown.unit = 7;
-        let rejected = publish(&node, Some(&token), unknown).await.unwrap_err();
+        let rejected = publish(&node, &token, unknown).await.unwrap_err();
         assert_eq!(rejected.code(), Code::InvalidArgument);
         assert_eq!(node.view.current(), Some(kept));
         assert_eq!(std::fs::read(&file).unwrap(), on_disk);
@@ -509,10 +514,10 @@ mod tests {
         let node = node().await;
         let token = node.view.token();
         let kept = view(ViewUnit::Partition, &[1]);
-        publish(&node, Some(&token), kept.clone()).await.unwrap();
+        publish(&node, &token, kept.clone()).await.unwrap();
         // A directory at the temporary name makes the write fail.
         std::fs::create_dir(node.dir.path().join("fabric-view.json.tmp")).unwrap();
-        let rejected = publish(&node, Some(&token), view(ViewUnit::Partition, &[2]))
+        let rejected = publish(&node, &token, view(ViewUnit::Partition, &[2]))
             .await
             .unwrap_err();
         assert_eq!(rejected.code(), Code::Unavailable);
@@ -526,7 +531,7 @@ mod tests {
         let node = node().await;
         let token = node.view.token();
         let kept = view(ViewUnit::Partition, &[1]);
-        publish(&node, Some(&token), kept.clone()).await.unwrap();
+        publish(&node, &token, kept.clone()).await.unwrap();
         let file = node.dir.path().join(VIEW_FILE);
 
         // The view file cannot be removed, so the token and the view stay

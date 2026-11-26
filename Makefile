@@ -6,7 +6,7 @@ GIT_SHA := $(shell git rev-parse --short HEAD)$(shell git diff-index --quiet HEA
 .PHONY: build image push clippy fmt test test-unit test-integration deploy undeploy clean
 
 build:
-	cargo build --release
+	cargo build --release --workspace
 
 clippy:
 	cargo clippy --workspace -- -D warnings
@@ -14,9 +14,10 @@ clippy:
 fmt:
 	cargo fmt --all --check
 
-# In-crate tests of every workspace member, which need no setup.
+# In-crate tests of every workspace member, which need no setup.  --bins is
+# for fmclient, a binary crate whose tests are in its bin target.
 test-unit:
-	cargo test --workspace --lib
+	cargo test --workspace --lib --bins
 
 # Integration tests: mock kubelet socket + fake VFIO devices.
 # No GPU or Kubernetes cluster required.

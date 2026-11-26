@@ -4,9 +4,10 @@ version = "0.2.0-rc.2"
 edition = "2021"
 
 [workspace]
-# The fabric view schema crate is a workspace member, so one lock file covers
-# it and the plugin.
-members = ["crates/fabric-api"]
+# The fabric view schema crate and fmclient, which fills the schema from the
+# Fabric Manager SDK, are workspace members.  One lock file covers them and
+# the plugin, so one commit builds both ends of the Publish call.
+members = ["crates/fabric-api", "crates/fmclient"]
 
 [lib]
 name = "kata_device_plugin"

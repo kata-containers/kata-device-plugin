@@ -1,0 +1,26 @@
+[package]
+name = "fmclient"
+version = "2.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "NVIDIA Fabric Manager client: partitions, NVLink status, and the fabric view it publishes to kata-device-plugin"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+# The schema of the view and the client end of the Publish call.
+kata-fabric-api = { path = "../fabric-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# claim_stdout calls dup2 on the standard descriptors.
+libc = "0.2"
+# libnvfm is loaded when the program starts, so the build needs no Fabric
+# Manager SDK.
+libloading = "0.8"
+# The Publish call is async.
+tokio = { version = "1", features = ["rt", "time"] }
+
+[dev-dependencies]
+# The tests of main.rs publish to a stand-in of the plugin served in-process.
+tokio = { version = "1", features = ["net", "sync"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"

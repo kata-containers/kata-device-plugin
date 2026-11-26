@@ -55,6 +55,7 @@ jobs:
               - 'Cargo.lock'
               - 'proto/**'
               - 'Dockerfile'
+              - 'crates/fmclient/Dockerfile'
               # Action/workflow bumps must build the image too - a broken or
               # malicious action update would otherwise merge untested.
               - '.github/workflows/**'

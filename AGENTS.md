@@ -5,7 +5,7 @@ Read [CLAUDE.md](CLAUDE.md) first. This file adds agent-specific constraints on 
 ## Language and style
 
 - **Rust only.** Never suggest Go, Python, or shell scripts for production code.
-- Follow the existing file structure: `main.rs` owns the watcher loop and CLI; `plugin.rs` owns the device plugin gRPC server; `vfio.rs` owns enumeration and PCI classification; `view.rs` owns the fabric view service and its token. `partition.rs` owns the devices of the active partitions in the fabric view.
+- Follow the existing file structure: `main.rs` owns the watcher loop and CLI; `plugin.rs` owns the device plugin gRPC server; `vfio.rs` owns enumeration and PCI classification; `view.rs` owns the fabric view service and its token. `partition.rs` owns the devices of the active partitions in the fabric view. `crates/fabric-api` owns the view schema and the Publish client and server. `crates/fmclient` is the Fabric Manager client that fills the view and publishes it.
 - KISS. Prefer a `match` over a registry, a concrete struct over a trait object, a flat module over a nested one.
 - No comments that restate what the code says. Only comment the WHY when it is non-obvious (hardware constraint, security invariant, ADR reference).
 
