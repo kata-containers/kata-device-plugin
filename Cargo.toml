@@ -3,6 +3,11 @@ name = "kata-device-plugin"
 version = "0.2.0-rc.2"
 edition = "2021"
 
+[workspace]
+# The fabric view schema crate is a workspace member, so one lock file covers
+# it and the plugin.
+members = ["crates/fabric-api"]
+
 [lib]
 name = "kata_device_plugin"
 path = "src/lib.rs"
