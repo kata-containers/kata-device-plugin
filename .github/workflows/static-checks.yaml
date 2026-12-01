@@ -168,7 +168,7 @@ jobs:
       - name: Install pinned Rust toolchain
         uses: $/.github/actions/rust-toolchain
 
-      - run: cargo install cargo-deny --locked
+      - run: cargo install cargo-deny@0.21.0 --locked
       - run: cargo deny check
 
   # Detect unused dependencies in Cargo.toml
