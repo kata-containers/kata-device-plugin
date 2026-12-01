@@ -2,7 +2,7 @@
 
 ## What this plugin does and does not do
 
-This is a **read-only** Kubernetes device plugin. It enumerates VFIO-bound passthrough devices on a node, classifies them by sysfs PCI identity, and advertises them to the Kubernetes scheduler as `nvidia.com/gpu` (and `nvidia.com/nvswitch` where NVSwitch devices are bound). It never binds, configures, or reconfigures any device. VFIO binding and all other infrastructure operations happen on the trusted side, outside the workload cluster.
+This is a **read-only** Kubernetes device plugin. It enumerates VFIO-bound passthrough devices on a node, classifies them by sysfs PCI identity, and advertises them to the Kubernetes scheduler as `nvidia.com/gpu` and `nvidia.com/nvswitch-fabric`. The plugin never binds, configures, or reconfigures any device. The [Service VM](#service-vm) section describes the fabric on each platform and its advertisement rule. VFIO binding and all other infrastructure operations happen on the trusted side, outside the workload cluster.
 
 A clash with another plugin advertising `nvidia.com/gpu` is intentional and detects misconfiguration: trusted and untrusted workloads do not share a cluster, so on a Kata/untrusted cluster nothing else exposes this resource.
 
@@ -12,7 +12,11 @@ The plugin talks only to the kubelet, over unix sockets. It has no Kubernetes AP
 
 **HGX H100, HGX B200/B300, GB200 NVL72, GB300, Vera Rubin.**
 
-GPUs (and NVSwitches, where the platform has them) are passed through to Kata VMs via VFIO. The plugin enumerates IOMMUFD cdevs under `/dev/vfio/devices/`, classifies each via `/sys/class/vfio-dev/vfioN/device` PCI vendor/class, and advertises each as one device of the matching resource.
+GPUs and the NVSwitch fabric are passed through to Kata VMs via VFIO. The plugin enumerates IOMMUFD cdevs under `/dev/vfio/devices/`. It classifies each cdev by the PCI vendor and class under `/sys/class/vfio-dev/vfioN/device`. For GPUs it groups the cdevs of one PCI device into one advertised device. The NVSwitch fabric is one device per node. Vendor and class do not decide fabric membership. The [Service VM](#service-vm) section gives the membership rule.
+
+## Service VM
+
+NVSwitch fabrics are never passed to tenant VMs. Each node has one Service VM that runs Fabric Manager in Shared NVSwitch mode. The Service VM is a Kata pod. It requests `nvidia.com/nvswitch-fabric: 1` on every platform. On HGX H100/H200 that one device holds the four NVSwitch chips. On HGX B200/B300 it holds the PFs of the management ConnectX. NVIDIA's integration guide passes those PFs to the Service VM together. They have the vendor and class of the node's data-path ConnectX NICs. The guide documents a VPD role marker that separates the two. pcilibs-rs reads the marker in its topology scan. The scan names the functions of the fabric. The plugin reads sysfs only. It binds nothing. The fabric is advertised only when every function named by the scan is bound. A Service VM therefore never starts with part of a fabric. Inside the VM, NVRC selects the H100-style or ConnectX-style fabric services from the same pcilibs-rs discovery. One Service VM image and one pod spec work on both platforms. GPU partition activation is then done through the Fabric Manager API as in the guide.
 
 ## Out of scope: multi-node NVLink (IMEX)
 
@@ -48,6 +52,8 @@ Deciding what an aggregate *is* (a tray, a half-node, the whole node) is consump
 
 The mechanics are secondary: two extended resources over the same hardware also cannot be reconciled (independent scheduler ledgers, no deallocation signal in the device plugin API). Even if they could be, the aggregation decision still would not belong here. If both granularities on one node ever become a hard requirement, that is DRA's partitionable-device model: revisit ADR 1000.
 
+The unit of advertisement is the smallest thing a consumer can take. For GPUs that is the PCI device. A multi-function device is one advertised device. Its CDI entry has every bound function that matches the device's `RESOURCES` row. No consumer can use a function without its siblings. The NVSwitch fabric is one device per node. It holds the four switch chips on H100/H200 or the PFs of the management ConnectX on B200/B300. It has exactly one consumer, the Service VM. It has exactly one valid shape, the whole fabric. A subset of a fabric is never a consumption choice for the layer above. GPUs have many valid consumption shapes. Devices with more than one valid consumption shape are not grouped.
+
 ### Why the plugin does not bind VFIO devices
 
 Binding a device is a reconfiguration of the infrastructure. The workload cluster is read-only toward the infrastructure; reconfiguration authority lives in the admin cluster. Placing a component that can bind devices inside the workload cluster would put infrastructure control next to the untrusted workloads it is meant to contain (boundary document, ADR 1000). The device plugin only declares what already exists.
@@ -58,7 +64,7 @@ The isolation primitive for untrusted workloads is the VM or CVM boundary, not p
 
 ## Cluster shape
 
-This plugin runs in the **workload cluster**, which is read-only toward the infrastructure. It never runs in the admin cluster. The admin cluster holds the components that bind VFIO devices and configure the NVLink fabric.
+This plugin runs in the **workload cluster**, which is read-only toward the infrastructure. It never runs in the admin cluster. The admin cluster holds the components that bind VFIO devices. NVLink fabric configuration runs in the Service VM. The Service VM is a Kata pod in the workload cluster. It holds the node's `nvidia.com/nvswitch-fabric` device.
 
 ```text
 Admin cluster                        Workload cluster
@@ -66,4 +72,5 @@ Admin cluster                        Workload cluster
 GPU Operator (driver, MIG, fabric)   kata-device-plugin (declares only)
 VFIO binder                          Kata VMs
                                      Workload pods requesting nvidia.com/gpu
+                                     Service VM pod requesting nvidia.com/nvswitch-fabric
 ```
