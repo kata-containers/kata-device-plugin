@@ -4,6 +4,11 @@
     "name": "kata-device-plugin",
     "version": "0.2.0-rc.2"
   },
+  "fabricView": {
+    "hostIpEnv": "KATA_DEVICE_PLUGIN_HOST_IP",
+    "port": 9877,
+    "stateDir": "/var/run/kata-device-plugin"
+  },
   "image": {
     "defaultTag": "v0.2.0-rc.2",
     "repository": "ghcr.io/kata-containers/kata-device-plugin"

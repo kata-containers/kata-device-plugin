@@ -1,0 +1,88 @@
+// Copyright (c) NVIDIA CORPORATION
+// SPDX-License-Identifier: Apache-2.0
+
+// The NVLink fabric partition view that a Service VM publishes to the host.
+//
+// In shared NVSwitch mode Fabric Manager (FM) runs in the Service VM and
+// activates GPU partitions.  GPUs in one active partition reach each other
+// over NVLink, so a tenant VM must receive the GPUs of exactly one active
+// partition.  FM identifies a GPU by its physical ID, the module slot on the
+// baseboard.  It has no PCI view of the host and, in a Service VM, no GPU
+// UUIDs.  The host resolves physical IDs to PCI functions through the
+// firmware slot labels (pcilibs-rs, module fabric).
+//
+// Field names follow NVIDIA's fmpm sample client (partitionId, isActive,
+// physicalId), so the shell snippets of the HGX guide read the JSON form of
+// these messages unchanged.
+syntax = "proto3";
+
+package kata.fabric.v1;
+
+// The result of fmGetSupportedFabricPartitions: every partition of the
+// topology, active or inactive.
+message PartitionList {
+  // FM SDK struct version.  The plugin does not read it.
+  uint32 version = 1;
+  uint32 max_num_partitions = 2;
+  repeated Partition partition_info = 3;
+}
+
+message Partition {
+  uint32 partition_id = 1;
+  bool is_active = 2;
+  repeated PartitionGpu gpu_info = 3;
+}
+
+message PartitionGpu {
+  // The module slot on the baseboard, counted from 1.  FM has no other
+  // identity for a GPU outside its own VM.
+  uint32 physical_id = 1;
+  // Empty in a Service VM, where FM has no GPU driver view.
+  string uuid = 2;
+  string pci_bus_id = 3;
+  uint32 num_nvlinks_available = 4;
+  uint32 max_num_nvlinks = 5;
+  uint32 nvlink_line_rate_mbps = 6;
+}
+
+// The result of fmGetUnsupportedFabricPartitions.  FM does not activate
+// these partitions because their NVLinks failed.
+message UnsupportedPartitionList {
+  uint32 version = 1;
+  repeated UnsupportedPartition partition_info = 2;
+}
+
+message UnsupportedPartition {
+  uint32 partition_id = 1;
+  repeated uint32 gpu_physical_ids = 2;
+}
+
+// The schedulable unit for the GPUs of active partitions, chosen by the
+// fabric owner.
+enum ViewUnit {
+  // One unit per active partition: a pod receives every GPU of the partition.
+  // This is the default because GPUs in one active partition reach each other
+  // over NVLink.
+  VIEW_UNIT_PARTITION = 0;
+  // One unit per GPU: a pod requests any count.  This unit is for an owner
+  // who holds the whole node.
+  VIEW_UNIT_GPU = 1;
+}
+
+// The message the fabric owner publishes: the two FM lists and the unit.
+message FabricView {
+  PartitionList partitions = 1;
+  UnsupportedPartitionList unsupported = 2;
+  // The JSON form carries the word "partition" or "gpu".
+  ViewUnit unit = 3;
+}
+
+message PublishResponse {}
+
+// kata-device-plugin serves this call on the host.  One call replaces the
+// stored view, which the plugin keeps until the next call or until a new
+// Allocate of the fabric deletes it.  The client publishes after it changes
+// partitions and then exits.
+service FabricViewService {
+  rpc Publish(FabricView) returns (PublishResponse);
+}

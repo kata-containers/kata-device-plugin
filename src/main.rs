@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-use kata_device_plugin::{plugin, vfio};
+use kata_device_plugin::{plugin, vfio, view};
 
+use anyhow::Context;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -30,12 +31,13 @@ fn parse_naming() -> anyhow::Result<vfio::Naming> {
 fn spawn_server(
     name: &str,
     naming: vfio::Naming,
+    publisher: Option<&plugin::Publisher>,
     shutdown: &CancellationToken,
     running: &Arc<Mutex<HashSet<String>>>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) {
     info!(resource = %name, "starting plugin");
-    let server = DeviceServer::new(
+    let mut server = DeviceServer::new(
         name,
         naming,
         vfio::VFIO_DIR,
@@ -43,6 +45,9 @@ fn spawn_server(
         plugin::SOCKET_DIR,
         plugin::CDI_DIR,
     );
+    if let Some(publisher) = publisher {
+        server = server.with_publisher(publisher);
+    }
     let token = shutdown.clone();
     let label = name.to_owned();
     let set = running.clone();
@@ -83,6 +88,39 @@ async fn main() -> anyhow::Result<()> {
     let running: Arc<Mutex<HashSet<String>>> = Arc::default();
     let mut tasks = Vec::new();
 
+    // A GPU-only node does not need the fabric view service, so a failed
+    // state directory or listener is not fatal and the device servers below
+    // still run.  The fabric server receives the publisher only with a bound
+    // listener, because the holder cannot use a token for a port without one.
+    let publisher = match view::open(Path::new(view::STATE_DIR), view::PORT).await {
+        Ok((view, tcp)) => {
+            let token = shutdown.clone();
+            let served = view.clone();
+            tasks.push(tokio::spawn(async move {
+                if let Err(e) = view::serve(served, tcp, token).await {
+                    tracing::warn!("fabric view service: {e:#}");
+                }
+            }));
+            // Without the node address the holder still receives the token,
+            // and an operator can set the endpoint in the holder by hand.
+            let endpoint = std::env::var(view::HOST_IP_ENV)
+                .context("read the variable")
+                .and_then(|ip| view::endpoint(&ip).with_context(|| format!("parse {ip:?}")))
+                .map_err(|e| {
+                    tracing::warn!(
+                        "{}: {e:#}: the fabric holder receives a token and no endpoint",
+                        view::HOST_IP_ENV
+                    )
+                })
+                .ok();
+            Some(plugin::Publisher { view, endpoint })
+        }
+        Err(e) => {
+            tracing::warn!("fabric view service disabled: {e:#}");
+            None
+        }
+    };
+
     // Reconcile loop: spawn a server for every name that should exist but
     // has none running.  Alias row names are always desired so the kubelet
     // sees the resource (zero capacity included) regardless of deployment
@@ -102,7 +140,14 @@ async fn main() -> anyhow::Result<()> {
         }
         for name in desired {
             if !running.lock().unwrap().contains(&name) {
-                spawn_server(&name, naming, &shutdown, &running, &mut tasks);
+                spawn_server(
+                    &name,
+                    naming,
+                    publisher.as_ref(),
+                    &shutdown,
+                    &running,
+                    &mut tasks,
+                );
             }
         }
         tokio::select! {

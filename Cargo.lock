@@ -898,6 +898,7 @@ dependencies = [
  "container-device-interface",
  "futures",
  "hyper-util",
+ "kata-fabric-api",
  "pcilibs-rs",
  "prost",
  "serde-saphyr",
@@ -912,6 +913,18 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "kata-fabric-api"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "serde",
+ "serde_json",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
 ]
 
 [[package]]

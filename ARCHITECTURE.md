@@ -6,7 +6,7 @@ This is a **read-only** Kubernetes device plugin. It enumerates VFIO-bound passt
 
 A clash with another plugin advertising `nvidia.com/gpu` is intentional and detects misconfiguration: trusted and untrusted workloads do not share a cluster, so on a Kata/untrusted cluster nothing else exposes this resource.
 
-The plugin talks only to the kubelet, over unix sockets. It has no Kubernetes API access, no RBAC, and no modes — behaviour is identical on every platform.
+The plugin talks to the kubelet over unix sockets. It serves one more endpoint, the fabric view service described below, to which only the holder of the fabric can publish. The plugin has no Kubernetes API access and no RBAC, and its behaviour is identical on every platform.
 
 ## Supported platforms
 
@@ -17,6 +17,18 @@ GPUs and the NVSwitch fabric are passed through to Kata VMs via VFIO. The plugin
 ## Service VM
 
 NVSwitch fabrics are never passed to tenant VMs. Each node has one Service VM that runs Fabric Manager in Shared NVSwitch mode. The Service VM is a Kata pod. It requests `nvidia.com/nvswitch-fabric: 1` on every platform. On HGX H100/H200 that one device holds the four NVSwitch chips. On HGX B200/B300 it holds the PFs of the management ConnectX. NVIDIA's integration guide passes those PFs to the Service VM together. They have the vendor and class of the node's data-path ConnectX NICs. The guide documents a VPD role marker that separates the two. pcilibs-rs reads the marker in its topology scan. The scan names the functions of the fabric. The plugin reads sysfs only. It binds nothing. The fabric is advertised only when every function named by the scan is bound. A Service VM therefore never starts with part of a fabric. Inside the VM, NVRC selects the H100-style or ConnectX-style fabric services from the same pcilibs-rs discovery. One Service VM image and one pod spec work on both platforms. GPU partition activation is then done through the Fabric Manager API as in the guide.
+
+## Fabric partitions
+
+In shared NVSwitch mode Fabric Manager in the Service VM activates GPU partitions. GPUs in one active partition reach each other over NVLink, so a tenant VM must receive the GPUs of exactly one active partition. This is an isolation requirement. The plugin has to advertise the partitions, but Fabric Manager runs in the Service VM and the plugin has no client for it.
+
+**The view.** The Fabric Manager client in the Service VM publishes the partition lists to the view service of the plugin in one gRPC call. The plugin stores the view on disk next to its token and reads it back after a restart. The next call replaces the view. Only the fabric holder may publish. The fabric's Allocate sets an endpoint and a new token in the environment of the container that receives the fabric, and the listener accepts only that token. The Allocate also deletes the stored view, which listed the partitions of the previous holder. The view is input for scheduling, and Fabric Manager enforces the partitions. A stale view therefore cannot give a pod the GPUs of another partition. A pod scheduled from a stale view can receive GPUs whose fabric is not ready, and CUDA initialization fails in that pod. The client therefore publishes after it changes partitions and then exits, so no connection stays open. The view carries a unit, `partition` or `gpu`, which the fabric owner chooses. The default is `partition`, one schedulable unit per active partition. The unit `gpu` is for an owner who holds the whole node. The plugin does not yet advertise partitions from the view. The schema is the `kata-fabric-api` crate in this repository.
+
+## Who may hold the fabric
+
+The fabric holder decides which GPUs share NVLink and publishes the fabric view. A tenant that holds the fabric can put its own GPUs and the GPUs of other tenants into one partition, which is a data path between tenants. The plugin cannot reject a requester: the kubelet's Allocate names devices, not pods, and the plugin has no API access. A capacity of one does not protect the fabric either, because a pending request of a tenant can be allocated the fabric when the Service VM restarts.
+
+Admission restricts the requesters: the chart ships a `ValidatingAdmissionPolicy` that denies `nvidia.com/nvswitch-fabric` in any pod outside the namespaces in `fabricOwnerNamespaces`. The policy needs Kubernetes 1.30 or later. Tenants have no verbs in the owner namespaces, so a tenant cannot `kubectl exec` into the Service VM. When a node is dedicated to one tenant who runs their own Service VM, the owner namespace is the namespace of that tenant.
 
 ## Out of scope: multi-node NVLink (IMEX)
 
@@ -48,7 +60,7 @@ DRA earns its place when there are real topology constraints — heterogeneous f
 
 ### Why there is no tray-level or aggregate resource
 
-Deciding what an aggregate *is* (a tray, a half-node, the whole node) is consumption policy, and that decision belongs to the layer above. The scheduler is free to consume the declared devices as a whole (`nvidia.com/gpu: 4` on a GB200 compute tray is the whole tray) or as a subset (`nvidia.com/gpu: 2`); the plugin does not pre-empt that choice by bundling devices into units. Whole-node intent is a count plus node labels and taints, expressed in pod specs and placement policy.
+Deciding what an aggregate *is* (a tray, a half-node, the whole node) is consumption policy, and that decision belongs to the layer above. The scheduler is free to consume the declared devices as a whole (`nvidia.com/gpu: 4` on a GB200 compute tray is the whole tray) or as a subset (`nvidia.com/gpu: 2`); the plugin does not pre-empt that choice by bundling devices into units. Whole-node intent is a count plus node labels and taints, expressed in pod specs and placement policy. Shared NVSwitch mode has one exception: GPUs in one active partition reach each other over NVLink, so a tenant VM must receive such a partition whole. The fabric owner, not the plugin, chooses that unit and publishes it in the fabric view (see "Fabric partitions").
 
 The mechanics are secondary: two extended resources over the same hardware also cannot be reconciled (independent scheduler ledgers, no deallocation signal in the device plugin API). Even if they could be, the aggregation decision still would not belong here. If both granularities on one node ever become a hard requirement, that is DRA's partitionable-device model: revisit ADR 1000.
 
@@ -60,7 +72,7 @@ Binding a device is a reconfiguration of the infrastructure. The workload cluste
 
 ### Why no privileged pods
 
-The isolation primitive for untrusted workloads is the VM or CVM boundary, not pod privilege. A privileged DaemonSet in the workload cluster is a standing high-privilege target next to untrusted workloads. Deleting the capability is stronger than fencing it. The device plugin reads `/dev/vfio/` to enumerate devices (read-only host path mount) and writes to the kubelet socket directory — both are narrow, named mounts, not broad privilege (ADR 10000).
+The isolation primitive for untrusted workloads is the VM or CVM boundary, not pod privilege. A privileged DaemonSet in the workload cluster is a standing high-privilege target next to untrusted workloads. Deleting the capability is stronger than fencing it. The DaemonSet mounts four named host paths: `/dev/vfio` read-only, the kubelet device-plugin socket directory, `/var/run/cdi` for the CDI specs, and `/var/run/kata-device-plugin` for the fabric view token and the last view. It exposes one hostPort, 9877, for the fabric view service. The port is open on every node address, but its only call needs the token the plugin issued. Fabric Manager enforces the partitions, so a wrong view does not give a tenant the GPUs of another partition (see "Fabric partitions"). None of this is broad privilege (ADR 10000).
 
 ## Cluster shape
 

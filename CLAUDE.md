@@ -4,18 +4,21 @@ Rust. No Go. No exceptions.
 
 ## What this is
 
-A Kubernetes device plugin DaemonSet that enumerates the node's VFIO-bound passthrough devices and declares them to the kubelet. Read-only toward the infrastructure — it only declares what exists, never binds or reconfigures anything (ADR 1000, boundary doc). It talks only to the kubelet over unix sockets; it has no Kubernetes API access.
+A Kubernetes device plugin DaemonSet that enumerates the node's VFIO-bound passthrough devices and declares them to the kubelet. Read-only toward the infrastructure: it only declares what exists, never binds or reconfigures anything (ADR 1000, boundary doc). It talks to the kubelet over unix sockets and serves the fabric view service, to which only the holder of the fabric can publish. It has no Kubernetes API access.
 
 ## Project layout
 
 ```text
 src/
-  main.rs      entry point: start one DeviceServer per present resource, wait for shutdown
+  main.rs      entry point: CLI, start the fabric view service, start one DeviceServer per present resource, wait for shutdown
   plugin.rs    DeviceServer (tonic gRPC impl) + socket/CDI-dir constants
   vfio.rs      IOMMUFD cdev enumeration + the RESOURCES table (PCI identity → resource name)
+  view.rs      fabric view service and its token (the Fabric Manager client in the Service VM publishes to it)
   cdi.rs       host-side CDI spec writer (read by the Kata shim)
 proto/
   deviceplugin.proto  kubelet device plugin v1beta1 API
+crates/
+  fabric-api/  the fabric view schema: proto, generated serde types, Publish client and server, token helpers
 build.rs       prost/tonic codegen from proto
 deploy/
   helm/kata-device-plugin/   the only deployment model
@@ -23,10 +26,10 @@ deploy/
 
 ## Principles
 
-- **KISS** — fewer files, fewer abstractions. No trait objects, no dynamic dispatch, no registry pattern, no config file. Exactly one CLI flag, `--resource-naming=alias|sku`, because an argument templates directly in the DaemonSet spec; everything else the plugin needs is a kernel, kubelet, or CDI contract expressed as a constant. The device set is dynamic: ListAndWatch polls, and servers for newly appearing resource names are spawned at runtime — no pod restart on device-set changes.
-- **No privileged pods** — the DaemonSet mounts `/dev/vfio` read-only and `/var/lib/kubelet/device-plugins` for the kubelet socket. Nothing else. Isolation is the VM boundary (ADR 10000).
+- **KISS**: fewer files, fewer abstractions. No trait objects, no dynamic dispatch, no registry pattern, no config file. Exactly one CLI flag, `--resource-naming=alias|sku`, because an argument templates directly in the DaemonSet spec. The node address is a runtime input too: the chart sets `KATA_DEVICE_PLUGIN_HOST_IP` from the downward API (`status.hostIP`), and the plugin has no other source for it. Everything else the plugin needs is a kernel, kubelet, or CDI contract expressed as a constant. The device set is dynamic: ListAndWatch polls, and servers for newly appearing resource names are spawned at runtime, so a device-set change needs no pod restart.
+- **No privileged pods**: the DaemonSet mounts `/dev/vfio` read-only, `/var/lib/kubelet/device-plugins` for the kubelet socket, `/var/run/cdi` for the CDI specs, and `/var/run/kata-device-plugin` for the fabric view token and the last view. It exposes one hostPort, 9877, for the view service. Nothing else. Isolation is the VM boundary (ADR 10000).
 - **No reconfiguration, no platform knowledge**: VFIO binding happens on the trusted side. The plugin has two inputs. The first is the IOMMUFD cdevs under `/dev/vfio/devices/`. The second is a read-only sysfs PCI scan that reads VPD for the fabric rows. The plugin binds nothing and writes nothing to sysfs. Each cdev is matched against the `RESOURCES` table in `src/vfio.rs`. The table has one row per PCI identity of a resource: (name, PCI vendor, optional PCI device, PCI class prefix, unit). The identity of a cdev is read from `/sys/class/vfio-dev/vfioN/device`. A bound cdev that matches a fabric row starts the pcilibs-rs topology scan. The fabric device holds the functions named by the scan. That includes a function that matches no row. A PCI-device resource is advertised when a matching device is bound. The fabric is advertised when every function named by the scan is bound. Every other unmatched device is ignored. Supporting a new device type is one table row and no other code change. IOMMUFD only. There is no legacy VFIO group backend. All paths are kernel contracts, not configuration.
-- **Supply, not demand** — the plugin declares what exists; how it is consumed is the scheduling layer's decision. Whole node vs subset (`nvidia.com/gpu: 4` vs `nvidia.com/gpu: 2`), exclusive tenancy, tray semantics: all of that is expressed in pod specs, node labels, and taints, never encoded here. No aggregate resources, no consumption modes (see ARCHITECTURE.md).
+- **Supply, not demand**: the plugin declares what exists, and the scheduling layer decides how it is consumed. Whole node vs subset (`nvidia.com/gpu: 4` vs `nvidia.com/gpu: 2`), exclusive tenancy, tray semantics: all of that is expressed in pod specs, node labels, and taints, never encoded here. No aggregate resources (see ARCHITECTURE.md) and no consumption modes of the plugin's own. The fabric view schema carries one unit, `partition` or `gpu`, which the fabric owner chooses. GPUs in one active partition reach each other over NVLink, so a tenant VM must receive one active partition whole. That is isolation, not a consumption preference. The unit `gpu` is for an owner who holds the whole node. Allocate names no pod, so admission restricts who may request the fabric: the chart ships a `ValidatingAdmissionPolicy` over `fabricOwnerNamespaces`.
 
 ## Resource name
 
@@ -46,8 +49,8 @@ Requires `protoc` (`apt install protobuf-compiler`).
 
 ```sh
 cargo build --release
-cargo clippy -- -D warnings
-cargo fmt --check
+cargo clippy --workspace -- -D warnings
+cargo fmt --all --check
 make image   # docker build
 ```
 

@@ -1,0 +1,71 @@
+{{- /*
+Admission restricts who may hold the fabric because the plugin cannot reject
+a requester: the kubelet's Allocate names devices, not pods (ARCHITECTURE.md,
+"Who may hold the fabric").  The resource name is read from the fabric rows
+of the generated index.json and is the same in both naming modes.
+*/}}
+{{- with .Values.fabricOwnerNamespaces }}
+{{- /* An older API server has no ValidatingAdmissionPolicy v1.  Rendering
+       fails here with the cause, because a skipped policy would install the
+       chart without the admission restriction. */}}
+{{- if semverCompare "<1.30.0-0" $.Capabilities.KubeVersion.Version }}
+{{- fail "fabricOwnerNamespaces needs ValidatingAdmissionPolicy v1 (Kubernetes 1.30 or later); set fabricOwnerNamespaces to [] to install without the policy" }}
+{{- end }}
+{{- $names := list }}
+{{- range ($.Files.Get "index.json" | fromJson).resourceNaming.aliasResources }}
+{{- if eq .unit "fabric" }}{{ $names = append $names .name | uniq }}{{ end }}
+{{- end }}
+{{- if ne (len $names) 1 }}{{ fail "index.json must name exactly one fabric resource" }}{{ end }}
+{{- $fabric := first $names }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ include "kata-device-plugin.fullname" $ }}-fabric-owner
+  labels:
+    app.kubernetes.io/name: kata-device-plugin
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    {{- /* Extended resources appear under limits, requests or both, and a
+           missing field is an error in CEL, hence the has() guards.  Init
+           containers can request extended resources; ephemeral containers
+           cannot.  There are two validations and not one over a concatenated
+           list because the schema types of the two container lists differ
+           and CEL cannot add them.  dyn() is for the type checker of the
+           policy controller, which cannot model the Quantity-valued maps of
+           ResourceRequirements.  Without dyn() it reports
+           `undefined field 'limits'`, but evaluation is the same in both
+           forms. */}}
+    {{- $holds := printf "has(c.resources) && ((has(dyn(c.resources).limits) && '%[1]s' in dyn(c.resources).limits) || (has(dyn(c.resources).requests) && '%[1]s' in dyn(c.resources).requests))" $fabric }}
+    {{- $message := printf "%s may only be requested from a fabric owner namespace (chart value fabricOwnerNamespaces)" $fabric }}
+    - expression: {{ printf "!object.spec.containers.exists(c, %s)" $holds | quote }}
+      message: {{ $message | quote }}
+    - expression: {{ printf "!has(object.spec.initContainers) || !object.spec.initContainers.exists(c, %s)" $holds | quote }}
+      message: {{ $message | quote }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ include "kata-device-plugin.fullname" $ }}-fabric-owner
+  labels:
+    app.kubernetes.io/name: kata-device-plugin
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    app.kubernetes.io/managed-by: {{ $.Release.Service }}
+spec:
+  policyName: {{ include "kata-device-plugin.fullname" $ }}-fabric-owner
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: {{ toJson . }}
+{{- end }}

@@ -16,6 +16,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY build.rs ./
 COPY proto/ proto/
 COPY src/ src/
+# cargo reads the manifest of every workspace member.
+COPY crates/ crates/
 
 RUN cargo build --release --locked
 
