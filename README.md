@@ -67,6 +67,12 @@ kubelet keeps a running pod's allocation under them. Those IDs match no
 device after the upgrade, so drain the pods that hold a GPU or the fabric
 first.
 
+Only maintained Kubernetes releases are supported. On all of them the kubelet
+forwards those CDI names to the container runtime: the `DevicePluginCDIDevices`
+feature gate is GA and locked on since Kubernetes 1.31. On an unsupported
+release without the gate, the Kata VM boots with the GPU cold-plugged but no
+device is injected into the container.
+
 No config file, no Kubernetes API access, and a single flag,
 `--resource-naming=alias|sku`, which picks between the table names and
 hardware-identity names like `nvidia.com/GH100_H100_SXM5_80GB`. Everything
