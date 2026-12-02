@@ -11,6 +11,12 @@ pub use pcilibs_rs::{IommufdDev, Sysfs, IOMMUFD_VFIO_DIR as VFIO_DIR, SYSFS as S
 /// No consumer can use one function without its siblings.
 pub type Device = Vec<IommufdDev>;
 
+/// The advertised devices of one resource, keyed by ID.  The ID is the lowest
+/// PCI slot among the functions of the device, for example `0000:1a:00`.  It
+/// depends on neither the other devices nor the cdev numbers.  The kubelet,
+/// the CDI spec and Allocate all use it.
+pub type Devices = BTreeMap<String, Device>;
+
 /// How the bound functions of a row are grouped into advertised devices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unit {
@@ -146,22 +152,20 @@ pub const RESOURCES: &[Resource] = &[
 ];
 
 /// Enumerate all IOMMUFD cdevs and group them into advertised devices by
-/// resource name.  The first matching row is used for each cdev.  A cdev is
-/// in at most one resource.  PCI-device rows order their devices by PCI
-/// address.  That order sets the advertised device IDs and the CDI spec
-/// indices.  A PCI address is the same after a reboot.  A cdev number is
-/// not.  The functions inside a device have the same order.  The fabric is
-/// one device.  It is advertised complete or not at all.
-pub fn discover(vfio_dir: &Path, sysfs: &Sysfs, naming: Naming) -> BTreeMap<String, Vec<Device>> {
+/// resource name.  Each cdev goes to the first matching row only.  Devices
+/// are keyed by PCI slot, so the kubelet list and the CDI spec are in PCI
+/// address order.  That order is the same after a reboot; cdev order is not.
+/// The functions inside a device are in the same order.  The fabric is one
+/// device, advertised complete or not at all.
+pub fn discover(vfio_dir: &Path, sysfs: &Sysfs, naming: Naming) -> BTreeMap<String, Devices> {
     // The enumerator returns cdev order.  A rebind or a reboot renumbers the
     // cdevs.  The PCI address order of the functions inside a device does
     // not change.
     let mut cdevs = pcilibs_rs::enumerate_iommufd(vfio_dir, sysfs);
     cdevs.sort_by(|a, b| a.bdf.cmp(&b.bdf));
-    // Functions of one PCI slot form one device.  ARCHITECTURE.md states that
-    // rule.  No row matches a multi-function device today.  The slot order is
-    // the device ID order.
-    let mut pci: BTreeMap<String, BTreeMap<String, Device>> = BTreeMap::new();
+    // Functions of one PCI slot form one device (see ARCHITECTURE.md), and
+    // the slot is its ID.  No row matches a multi-function device today.
+    let mut pci: BTreeMap<String, Devices> = BTreeMap::new();
     // The cdevs that match no PCI-device row.  The fabric functions are
     // selected from these.  Their class is not checked.
     let mut rest: Vec<IommufdDev> = Vec::new();
@@ -201,32 +205,30 @@ pub fn discover(vfio_dir: &Path, sysfs: &Sysfs, naming: Naming) -> BTreeMap<Stri
     // A fabric can hold several PCI devices.  The SKU of one function would
     // be a wrong name for it.  The fabric uses its alias in both naming
     // modes.
-    let fabric = scan
-        .then(|| fabric(sysfs, rest))
-        .flatten()
-        .map(|device| (FABRIC.to_owned(), vec![device]));
-    pci.into_iter()
-        .map(|(name, devices)| (name, devices.into_values().collect()))
-        .chain(fabric)
-        .collect()
+    if let Some((id, device)) = scan.then(|| fabric(sysfs, rest)).flatten() {
+        pci.entry(FABRIC.to_owned()).or_default().insert(id, device);
+    }
+    pci
 }
 
-/// The fabric of the node as one device.  Only the scan selects its
-/// functions.  `None` unless every function named by the scan is in
-/// `cdevs`.  A Service VM with part of a fabric cannot configure it.  The
-/// device plugin API has no way to delay an allocation.
-fn fabric(sysfs: &Sysfs, cdevs: Vec<IommufdDev>) -> Option<Device> {
+/// The fabric of the node as one device, with its ID: the lowest of the PCI
+/// slots it spans.  Only the scan selects its functions.  `None` unless every
+/// function named by the scan is in `cdevs`.  A Service VM cannot configure
+/// part of a fabric, and the device plugin API cannot delay an allocation.
+fn fabric(sysfs: &Sysfs, cdevs: Vec<IommufdDev>) -> Option<(String, Device)> {
     let topology = fabric_topology(sysfs)?;
     let named: Vec<&str> = topology.fabric().collect();
     let device: Device = cdevs
         .into_iter()
         .filter(|cdev| named.contains(&cdev.bdf.as_str()))
         .collect();
-    // No named function is bound.  The cdevs that started the scan are then
-    // data-path NICs.  That is not a partial bind.  It is not logged.
-    if device.is_empty() {
-        return None;
-    }
+    // No named function is bound: the cdevs that started the scan are
+    // data-path NICs.  That is not a partial bind, so it is not logged.
+    let id = device
+        .iter()
+        .map(|cdev| pcilibs_rs::slot(&cdev.bdf))
+        .min()?
+        .to_owned();
     if device.len() < named.len() {
         let missing: Vec<&str> = named
             .into_iter()
@@ -240,7 +242,7 @@ fn fabric(sysfs: &Sysfs, cdevs: Vec<IommufdDev>) -> Option<Device> {
         );
         return None;
     }
-    Some(device)
+    Some((id, device))
 }
 
 /// The switch chips and NVSwitch management PFs of the node, bound or not.
@@ -330,11 +332,15 @@ mod tests {
     use tempfile::TempDir;
 
     /// Cdev numbers per advertised device.
-    fn nums(devices: &[Device]) -> Vec<Vec<u32>> {
+    fn nums(devices: &Devices) -> Vec<Vec<u32>> {
         devices
-            .iter()
+            .values()
             .map(|device| device.iter().map(|cdev| cdev.num).collect())
             .collect()
+    }
+
+    fn ids(devices: &Devices) -> Vec<&str> {
+        devices.keys().map(String::as_str).collect()
     }
 
     fn add_gpu_at(root: &Path, n: u32, address: &str) {
@@ -377,7 +383,9 @@ mod tests {
         let map = discover(root.path(), &Sysfs::new(root.path()), Naming::Alias);
         assert_eq!(map.len(), 2);
         assert_eq!(nums(&map["nvidia.com/gpu"]), vec![vec![7], vec![42]]);
-        assert!(map["nvidia.com/gpu"][0][0].path.ends_with("devices/vfio7"));
+        assert!(map["nvidia.com/gpu"]["0000:07:00"][0]
+            .path
+            .ends_with("devices/vfio7"));
         assert_eq!(nums(&map["nvidia.com/nvswitch-fabric"]), vec![vec![9]]);
     }
 
@@ -590,6 +598,45 @@ mod tests {
         let map = discover(r, &Sysfs::new(r), Naming::Alias);
         assert_eq!(map.len(), 1);
         assert_eq!(nums(&map["nvidia.com/gpu"]), vec![vec![0]]);
+    }
+
+    #[test]
+    fn gpu_keeps_its_id_when_a_lower_slot_gpu_is_unbound() {
+        // With index IDs the remaining GPU would move from ID 1 to ID 0, and
+        // ID 1 of a running pod would match no device.
+        let root = TempDir::new().unwrap();
+        let r = root.path();
+        testfs::add_gpu(r, 42);
+        testfs::add_gpu(r, 7);
+        let map = discover(r, &Sysfs::new(r), Naming::Alias);
+        assert_eq!(ids(&map["nvidia.com/gpu"]), ["0000:07:00", "0000:2a:00"]);
+        std::fs::remove_file(r.join("devices/vfio7")).unwrap();
+        let map = discover(r, &Sysfs::new(r), Naming::Alias);
+        assert_eq!(ids(&map["nvidia.com/gpu"]), ["0000:2a:00"]);
+    }
+
+    #[test]
+    fn fabric_id_is_the_lowest_slot_in_either_cdev_order() {
+        // H100 has switch chips in several slots.  The ID is the lowest slot in
+        // either bind order.
+        for (low, high) in [(5u32, 9u32), (9, 5)] {
+            let root = TempDir::new().unwrap();
+            let r = root.path();
+            testfs::add_at(r, low, "0000:0c:00.0", 0x10de, 0x22a3, 0x068000);
+            testfs::add_at(r, high, "0000:03:00.0", 0x10de, 0x22a3, 0x068000);
+            let map = discover(r, &Sysfs::new(r), Naming::Alias);
+            assert_eq!(ids(&map[FABRIC]), ["0000:03:00"]);
+        }
+
+        // The management ConnectX has four functions in one slot.
+        let root = TempDir::new().unwrap();
+        let r = root.path();
+        for function in 0..4u32 {
+            let address = format!("0000:05:00.{function}");
+            testfs::add_connectx_cdev(r, 10 + function, &address, function < 2);
+        }
+        let map = discover(r, &Sysfs::new(r), Naming::Alias);
+        assert_eq!(ids(&map[FABRIC]), ["0000:05:00"]);
     }
 
     #[test]
