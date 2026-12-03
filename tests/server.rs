@@ -14,6 +14,7 @@ use kata_device_plugin::dp::v1beta1::{
 };
 use kata_device_plugin::plugin::DeviceServer;
 use kata_device_plugin::vfio::Naming;
+use kata_fabric_api::ViewUnit;
 use pcilibs_rs::testfs::{add as add_dev, add_at};
 use pcilibs_rs::Sysfs;
 use tempfile::TempDir;
@@ -576,11 +577,15 @@ async fn sku_mode_serves_under_the_sku_name() {
     // End to end under a SKU-resolved name: socket, registration, CDI spec
     // file, and device IDs must all follow the resolved name, not the row.
     let vfio = fake_vfio(2);
-    let name =
-        kata_device_plugin::vfio::discover(vfio.path(), &Sysfs::new(vfio.path()), Naming::Sku)
-            .into_keys()
-            .next()
-            .expect("two H100 cdevs resolve to one SKU name");
+    let name = kata_device_plugin::vfio::discover(
+        vfio.path(),
+        &Sysfs::new(vfio.path()),
+        Naming::Sku,
+        None,
+    )
+    .into_keys()
+    .next()
+    .expect("two H100 cdevs resolve to one SKU name");
     assert!(name.starts_with("nvidia.com/GH100"), "{name}");
 
     let sock = format!("kata-{}.sock", name.rsplit('/').next().unwrap());
@@ -638,7 +643,16 @@ async fn gpu_and_nvswitch_fabric_filtered_by_pci_class() {
     }
     add_dev(vfio.path(), 5, 0x15b3, 0x101e, 0x020000);
 
-    let node = Node::start(vfio, &["nvidia.com/gpu", "nvidia.com/nvswitch-fabric"]).await;
+    // The fabric is bound, so the GPUs are advertised only under a published
+    // view.  Unit gpu advertises one device per GPU.
+    let owner = published(fabric_view(ViewUnit::Gpu, &[])).await;
+    let node = Node::start_with(
+        vfio,
+        &["nvidia.com/gpu", "nvidia.com/nvswitch-fabric"],
+        Naming::Alias,
+        Some(&owner.publisher),
+    )
+    .await;
 
     for (sock, expected) in [("kata-gpu.sock", 2), ("kata-nvswitch-fabric.sock", 1)] {
         let (_stream, resp) = node.snapshot(sock).await;
@@ -655,4 +669,5 @@ async fn gpu_and_nvswitch_fabric_filtered_by_pci_class() {
     assert!(!gpu.contains("devices/vfio5") && !sw.contains("devices/vfio5"));
 
     node.shutdown().await;
+    owner.stop.cancel();
 }

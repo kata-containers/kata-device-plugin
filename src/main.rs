@@ -92,6 +92,8 @@ async fn main() -> anyhow::Result<()> {
     // state directory or listener is not fatal and the device servers below
     // still run.  The fabric server receives the publisher only with a bound
     // listener, because the holder cannot use a token for a port without one.
+    // Without the service the node has no view, so a node with a completely
+    // bound fabric advertises no GPU.
     let publisher = match view::open(Path::new(view::STATE_DIR), view::PORT).await {
         Ok((view, tcp)) => {
             let token = shutdown.clone();
@@ -128,10 +130,14 @@ async fn main() -> anyhow::Result<()> {
     // are never stopped — a name whose devices vanish keeps advertising
     // zero capacity via its own ListAndWatch poller.
     loop {
+        let current = publisher
+            .as_ref()
+            .and_then(|publisher| publisher.view.current());
         let mut desired: Vec<String> = vfio::discover(
             Path::new(vfio::VFIO_DIR),
             &vfio::Sysfs::new(Path::new(vfio::SYSFS_ROOT)),
             naming,
+            current.as_ref(),
         )
         .into_keys()
         .collect();

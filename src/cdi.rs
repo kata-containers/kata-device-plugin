@@ -42,6 +42,7 @@ pub fn write_cdi_spec(
                 container_edits: ContainerEdits {
                     device_nodes: Some(
                         device
+                            .functions
                             .iter()
                             .map(|function| DeviceNode {
                                 path: function.path.to_string_lossy().into_owned(),
@@ -97,7 +98,7 @@ mod tests {
         for n in nums {
             testfs::add_gpu(root.path(), *n);
         }
-        vfio::discover(root.path(), &Sysfs::new(root.path()), Naming::Alias)
+        vfio::discover(root.path(), &Sysfs::new(root.path()), Naming::Alias, None)
             .remove("nvidia.com/gpu")
             .unwrap_or_default()
     }
@@ -184,7 +185,7 @@ mod tests {
         for n in [3u32, 4] {
             testfs::add_nvswitch(root.path(), n);
         }
-        let devs = vfio::discover(root.path(), &Sysfs::new(root.path()), Naming::Alias)
+        let devs = vfio::discover(root.path(), &Sysfs::new(root.path()), Naming::Alias, None)
             .remove("nvidia.com/nvswitch-fabric")
             .unwrap_or_default();
 
@@ -210,7 +211,7 @@ mod tests {
                 function < 2,
             );
         }
-        let devs = vfio::discover(root.path(), &Sysfs::new(root.path()), Naming::Alias)
+        let devs = vfio::discover(root.path(), &Sysfs::new(root.path()), Naming::Alias, None)
             .remove("nvidia.com/nvswitch-fabric")
             .unwrap_or_default();
 

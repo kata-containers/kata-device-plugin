@@ -2,7 +2,7 @@
 
 ## What this plugin does and does not do
 
-This is a **read-only** Kubernetes device plugin. It enumerates VFIO-bound passthrough devices on a node, classifies them by sysfs PCI identity, and advertises them to the Kubernetes scheduler as `nvidia.com/gpu` and `nvidia.com/nvswitch-fabric`. The plugin never binds, configures, or reconfigures any device. The [Service VM](#service-vm) section describes the fabric on each platform and its advertisement rule. VFIO binding and all other infrastructure operations happen on the trusted side, outside the workload cluster.
+This is a **read-only** Kubernetes device plugin. It enumerates VFIO-bound passthrough devices on a node, classifies them by sysfs PCI identity, and advertises them to the Kubernetes scheduler as `nvidia.com/gpu`, `nvidia.com/nvswitch-fabric` and `nvidia.com/nvlink-{k}gpu`. The plugin never binds, configures, or reconfigures any device. The [Service VM](#service-vm) section describes the fabric on each platform and its advertisement rule. The [Fabric partitions](#fabric-partitions) section describes `nvidia.com/nvlink-{k}gpu`. VFIO binding and all other infrastructure operations happen on the trusted side, outside the workload cluster.
 
 A clash with another plugin advertising `nvidia.com/gpu` is intentional and detects misconfiguration: trusted and untrusted workloads do not share a cluster, so on a Kata/untrusted cluster nothing else exposes this resource.
 
@@ -12,7 +12,7 @@ The plugin talks to the kubelet over unix sockets. It serves one more endpoint, 
 
 **HGX H100, HGX B200/B300, GB200 NVL72, GB300, Vera Rubin.**
 
-GPUs and the NVSwitch fabric are passed through to Kata VMs via VFIO. The plugin enumerates IOMMUFD cdevs under `/dev/vfio/devices/`. It classifies each cdev by the PCI vendor and class under `/sys/class/vfio-dev/vfioN/device`. For GPUs it groups the cdevs of one PCI device into one advertised device. The NVSwitch fabric is one device per node. Vendor and class do not decide fabric membership. The [Service VM](#service-vm) section gives the membership rule.
+GPUs and the NVSwitch fabric are passed through to Kata VMs via VFIO. The plugin enumerates IOMMUFD cdevs under `/dev/vfio/devices/`. It classifies each cdev by the PCI vendor and class under `/sys/class/vfio-dev/vfioN/device`. For GPUs it groups the cdevs of one PCI device into one advertised device. The NVSwitch fabric is one device per node. Vendor and class do not decide fabric membership. The [Service VM](#service-vm) section gives the membership rule. Under a published partition view the GPUs of one active partition are one device (see [Fabric partitions](#fabric-partitions)).
 
 ## Service VM
 
@@ -22,7 +22,26 @@ NVSwitch fabrics are never passed to tenant VMs. Each node has one Service VM th
 
 In shared NVSwitch mode Fabric Manager in the Service VM activates GPU partitions. GPUs in one active partition reach each other over NVLink, so a tenant VM must receive the GPUs of exactly one active partition. This is an isolation requirement. The plugin has to advertise the partitions, but Fabric Manager runs in the Service VM and the plugin has no client for it.
 
-**The view.** The Fabric Manager client in the Service VM publishes the partition lists to the view service of the plugin in one gRPC call. The plugin stores the view on disk next to its token and reads it back after a restart. The next call replaces the view. Only the fabric holder may publish. The fabric's Allocate sets an endpoint and a new token in the environment of the container that receives the fabric, and the listener accepts only that token. The Allocate also deletes the stored view, which listed the partitions of the previous holder. The view is input for scheduling, and Fabric Manager enforces the partitions. A stale view therefore cannot give a pod the GPUs of another partition. A pod scheduled from a stale view can receive GPUs whose fabric is not ready, and CUDA initialization fails in that pod. The client therefore publishes after it changes partitions and then exits, so no connection stays open. The view carries a unit, `partition` or `gpu`, which the fabric owner chooses. The default is `partition`, one schedulable unit per active partition. The unit `gpu` is for an owner who holds the whole node. The plugin does not yet advertise partitions from the view. The schema is the `kata-fabric-api` crate in this repository.
+Fabric Manager names a GPU by its physical ID, which is the module slot on the baseboard, and the host names it by its PCI address. The firmware slot label of the PCI function connects the two (`/sys/bus/pci/devices/<bdf>/label`, "GPU0, SMX7" on DGX systems). A GPU without a parsable label resolves to no partition, so a board with unknown labels advertises no partition. The resolution is in pcilibs-rs (`fabric`).
+
+**The view.** The Fabric Manager client in the Service VM publishes the partition lists to the view service of the plugin in one gRPC call. The plugin stores the view on disk next to its token and reads it back after a restart. The next call replaces the view. Only the fabric holder may publish. The fabric's Allocate sets an endpoint and a new token in the environment of the container that receives the fabric, and the listener accepts only that token. The Allocate also deletes the stored view, which listed the partitions of the previous holder. The view is input for scheduling, and Fabric Manager enforces the partitions. A stale view therefore cannot give a pod the GPUs of another partition. A pod scheduled from a stale view can receive GPUs whose fabric is not ready, and CUDA initialization fails in that pod. The client therefore publishes after it changes partitions and then exits, so no connection stays open. A new view can regroup a GPU that a pod holds, for example from a partition of one GPU into a partition of two. The device plugin API has no deallocation signal, so the plugin does not know that the GPU is held and advertises the new partition as Healthy. A pod scheduled on it cannot receive the held GPU and fails to start. The fabric owner therefore drains the pods that hold a GPU of the affected partitions before publishing a view that regroups them. The view carries a unit, `partition` or `gpu`, which the fabric owner chooses. The default is `partition`, one schedulable unit per active partition. The unit `gpu` is for an owner who holds the whole node. The schema is the `kata-fabric-api` crate in this repository.
+
+**The unit.** An active partition of more than one GPU is one device of its own extended resource, whose name carries the size, for example `nvidia.com/nvlink-4gpu`. The device holds every function of every member GPU, and its ID is `p<id>` with the partition ID of Fabric Manager, for example `p4`. A count of `nvidia.com/gpu` was rejected for partitions because four GPUs connected by NVLink and four separate GPUs have the same count. With one resource per size the scheduler has the number of free partitions of that size. This is not an aggregate resource in the sense of the section below: the fabric owner defines the partition in the Service VM, and it can be consumed only whole.
+
+A partition of one GPU is a plain `nvidia.com/gpu` with the PCI slot of the GPU as its ID. The unit `gpu` gives the GPU the same ID, so a change of the unit does not rename a GPU that a pod holds.
+
+An active partition is advertised Healthy when Fabric Manager supports it, no other active partition names one of its GPUs, and every member is bound and labeled on this host. Every other active partition is advertised Unhealthy under the name of the size that Fabric Manager lists. The kubelet counts an Unhealthy device in capacity but not in allocatable, so the partition is visible on the node and no pod can be scheduled on it. The plugin logs the reason. An active partition with no member bound on this host is not advertised.
+
+**What the node advertises.**
+
+| fabric | view | unit | GPUs |
+| --- | --- | --- | --- |
+| not completely VFIO-bound, or none | none | | one device per GPU |
+| completely VFIO-bound | none | | none until the Service VM publishes |
+| any | present | `partition` | one device per active partition |
+| any | present | `gpu` | one device per GPU |
+
+A view is used whether the fabric is bound or not. It carries the unit, so the owner of the fabric chooses the unit in the pod spec of the Service VM. The owner is the infrastructure or a tenant with a dedicated node.
 
 ## Who may hold the fabric
 

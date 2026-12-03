@@ -9,15 +9,18 @@ never binds, configures, or reconfigures a device.
 
 ## How it works
 
-Every device this plugin can advertise is one row in a compile-time table
-([`src/vfio.rs`](src/vfio.rs)): a Kubernetes extended-resource name plus the
-PCI vendor and class prefix that identify it in `/sys/class/vfio-dev`.
+Every PCI device this plugin can advertise matches one row in a compile-time
+table ([`src/vfio.rs`](src/vfio.rs)): a Kubernetes extended-resource name plus
+the PCI vendor and class prefix that identify it in `/sys/class/vfio-dev`.
+The NVLink partition resources are not rows: they are derived from the GPU
+rows at runtime.
 
 | Resource | PCI identity |
 | --- | --- |
 | `nvidia.com/gpu` | `0x10de`, class `0x0302xx` (3D controller) |
 | `nvidia.com/nvswitch-fabric` | `0x10de`, class `0x0680xx` (bridge: other), the NVSwitch chips |
 | `nvidia.com/nvswitch-fabric` | `0x15b3`, class `0x0207xx` (InfiniBand controller), NVSwitch management PFs only |
+| `nvidia.com/nvlink-{k}gpu` | no row. One device per active Fabric Manager partition of k GPUs, k greater than 1, from the view that the Service VM publishes |
 
 On HGX H100/H200 the NVSwitches are PCI bridge functions. On HGX B200/B300
 they are represented by the PFs of a management ConnectX ([HGX Shared
@@ -38,15 +41,22 @@ therefore appears twice.
 
 [hgx-guide]: https://docs.nvidia.com/hgx-platforms/shared-nvswitch-gpu-passthrough-virtualization-integration-guide.pdf
 
-A PCI-device resource is advertised when a matching device is VFIO-bound.
-The fabric is advertised when every function named by the topology scan is
-VFIO-bound. Both are declared by the node, not configured. Supporting a new
-device type is one table row and no other code change.
+A GPU resource is advertised when a matching device is VFIO-bound. A
+published fabric view can group GPUs into partition devices, and a node with
+a completely bound fabric advertises no GPU before the Service VM publishes
+a view. The fabric is advertised when every function named by the topology
+scan is VFIO-bound. Both are declared by the node, not configured. A new GPU
+alias or a new PCI identity of the fabric is one table row and no other code
+change. A device type that is neither a GPU nor the fabric needs a new
+`Unit` variant in `src/vfio.rs`.
 
 The plugin declares supply only. How devices are consumed, as a whole tray
 (`nvidia.com/gpu: 4` on a GB200 compute tray) or as a subset, is a scheduling
 decision expressed in pod specs, node labels, and taints; the plugin never
-aggregates or partitions what the node declares.
+aggregates or partitions what the node declares. It defines neither the
+NVSwitch fabric nor an NVLink partition: the hardware defines the fabric and
+the fabric owner defines a partition. Each can be consumed only whole
+([ARCHITECTURE.md](ARCHITECTURE.md#fabric-partitions)).
 
 For each present resource the plugin:
 
@@ -61,11 +71,15 @@ For each present resource the plugin:
    and the Kata shim attaches the cold-plugged VM devices to the right
    container.
 
-A device's ID is its lowest PCI slot. Binding, unbinding or rebinding devices
-does not change it. Releases up to v0.2.0-rc.2 used indices as IDs, and the
-kubelet keeps a running pod's allocation under them. Those IDs match no
-device after the upgrade, so drain the pods that hold a GPU or the fabric
-first.
+A device's ID is its lowest PCI slot. An NVLink partition of more than one
+GPU has the ID `p<id>` with the partition ID of Fabric Manager, for example
+`nvidia.com/nvlink-4gpu=p4`. Binding, unbinding or rebinding devices does not
+change an ID. Releases up to v0.2.0-rc.2 used indices as IDs, and the kubelet
+keeps a running pod's allocation under them. Those IDs match no device after
+the upgrade, so drain the pods that hold a GPU or the fabric first. A view
+that regroups GPUs also needs a drain: the plugin has no release signal, so
+drain the pods that hold a GPU of the affected partitions before the Service
+VM publishes the new view.
 
 Only maintained Kubernetes releases are supported. On all of them the kubelet
 forwards those CDI names to the container runtime: the `DevicePluginCDIDevices`
@@ -168,7 +182,9 @@ supported naming modes, and default chart image from a pinned chart release.
 address variable of the fabric view service.
 `aliasResources` lists the fixed names. In `sku` mode, the names come from the
 PCI ID database at runtime and can fall back to an alias when a device ID is
-unknown. The index therefore does not enumerate SKU names. The generated
+unknown. The index therefore does not enumerate SKU names. It does not
+enumerate the `nvidia.com/nvlink-{k}gpu` names either, because the size k
+comes from the Fabric Manager partition view at runtime. The generated
 `values.schema.json` checks `resourceNaming` when Helm reads the chart.
 
 Both files are generated from the Rust resource table, the constants of the
