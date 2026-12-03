@@ -88,6 +88,27 @@ jobs:
           fi
           docker push "${TAG}"
 
+  # The fmclient image is not published.  This job only checks that its
+  # Dockerfile builds on both architectures.
+  build-fmclient-image:
+    name: Build fmclient image (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit-hash != '' && inputs.commit-hash || github.sha }}
+          persist-credentials: false
+
+      - name: Build the fmclient image
+        run: docker build -f crates/fmclient/Dockerfile .
+
   pr-manifest:
     name: PR manifest
     needs: build-image

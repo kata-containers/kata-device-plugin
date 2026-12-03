@@ -15,7 +15,7 @@ use kata_device_plugin::dp::v1beta1::{
 use kata_device_plugin::plugin::{DeviceServer, Publisher};
 use kata_device_plugin::vfio::Naming;
 use kata_device_plugin::view;
-use kata_fabric_api::grpc::{with_token, FabricViewServiceClient};
+use kata_fabric_api::grpc::Target;
 use kata_fabric_api::v1::{self, FabricView};
 use kata_fabric_api::ViewUnit;
 use pcilibs_rs::testfs::{add as add_dev, add_at};
@@ -96,14 +96,10 @@ pub struct Published {
 impl Published {
     /// One Publish call with the current token.
     pub async fn publish(&self, fabric_view: FabricView) {
-        let channel = Endpoint::from_shared(format!("http://127.0.0.1:{}", self.port))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
         let token = self.publisher.view.token();
-        FabricViewServiceClient::new(channel)
-            .publish(with_token(Request::new(fabric_view), &token).unwrap())
+        Target::new(&format!("http://127.0.0.1:{}", self.port), &token)
+            .unwrap()
+            .publish(fabric_view)
             .await
             .unwrap();
     }

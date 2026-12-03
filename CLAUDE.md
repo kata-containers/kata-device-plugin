@@ -20,6 +20,7 @@ proto/
   deviceplugin.proto  kubelet device plugin v1beta1 API
 crates/
   fabric-api/  the fabric view schema: proto, generated serde types, Publish client and server, token helpers
+  fmclient/    the Fabric Manager SDK client: lists and activates partitions, publishes the view from the Service VM
 build.rs       prost/tonic codegen from proto
 deploy/
   helm/kata-device-plugin/   the only deployment model

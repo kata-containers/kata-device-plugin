@@ -336,5 +336,7 @@ jobs:
       - run: cargo install cargo-bloat --locked
       - run: cargo bloat --locked --release --all-features -n 20
 
-  # No miri job (unlike NVRC): this crate forbids unsafe_code at compile
-  # time, and miri cannot interpret tempfile/tokio in the test harness.
+  # No miri job (unlike NVRC).  The plugin forbids unsafe_code at compile
+  # time, and most of fmclient's unsafe code calls libnvfm, which CI does
+  # not have.  miri also cannot interpret tempfile or tokio in the test
+  # harness.

@@ -109,8 +109,14 @@ The test suite mocks VFIO with temp directories (fake cdevs + sysfs
 identities) and runs a mock kubelet on unix sockets that probes the plugin
 endpoint exactly like the real device manager — so registration ordering,
 stream lifecycle, and CDI output are all covered without hardware. The
-fabric view service has its own tests in `src/view.rs`, which publish over
-TCP with and without the token.
+fabric view service has its own tests in `src/view.rs`. They publish over
+TCP with the shipped client, with the current token and with a wrong one,
+and they call the server directly without a token.
+
+[`crates/fmclient`](crates/fmclient/README.md) is the Fabric Manager client
+that publishes the view from the Service VM. `cargo build -p fmclient`
+builds it, and `docker build -f crates/fmclient/Dockerfile .` builds its
+image.
 
 ## Deploying
 
