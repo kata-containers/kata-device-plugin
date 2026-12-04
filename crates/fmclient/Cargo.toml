@@ -15,7 +15,7 @@ serde_json = "1"
 libc = "0.2"
 # libnvfm is loaded when the program starts, so the build needs no Fabric
 # Manager SDK.
-libloading = "0.8"
+libloading = "0.9"
 # The Publish call is async.
 tokio = { version = "1", features = ["rt", "time"] }
 
