@@ -17,6 +17,7 @@ rows at runtime.
 
 | Resource | PCI identity |
 | --- | --- |
+| `nvidia.com/gpu` | `0x10de`, class `0x0300xx` (VGA controller) |
 | `nvidia.com/gpu` | `0x10de`, class `0x0302xx` (3D controller) |
 | `nvidia.com/nvswitch-fabric` | `0x10de`, class `0x0680xx` (bridge: other), the NVSwitch chips |
 | `nvidia.com/nvswitch-fabric` | `0x15b3`, class `0x0207xx` (InfiniBand controller), NVSwitch management PFs only |
