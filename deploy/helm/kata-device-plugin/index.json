@@ -1,8 +1,8 @@
 {
   "chart": {
-    "appVersion": "0.2.0-rc.2",
+    "appVersion": "0.2.0",
     "name": "kata-device-plugin",
-    "version": "0.2.0-rc.2"
+    "version": "0.2.0"
   },
   "fabricView": {
     "hostIpEnv": "KATA_DEVICE_PLUGIN_HOST_IP",
@@ -10,7 +10,7 @@
     "stateDir": "/var/run/kata-device-plugin"
   },
   "image": {
-    "defaultTag": "v0.2.0-rc.2",
+    "defaultTag": "v0.2.0",
     "repository": "ghcr.io/kata-containers/kata-device-plugin"
   },
   "resourceNaming": {
