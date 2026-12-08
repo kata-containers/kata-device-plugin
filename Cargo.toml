@@ -24,7 +24,7 @@ hyper-util = "0.1"
 # Pinned to the serde-saphyr migration until the next crates.io release.
 container-device-interface = { git = "https://github.com/cncf-tags/container-device-interface-rs", rev = "32972e59702cf2ff5d9851bded87bcc1fd962e65" }
 kata-fabric-api = { path = "crates/fabric-api" }
-pcilibs-rs = "0.2.0"
+pcilibs-rs = "0.2.1"
 prost = "0.14"
 serde_json = "1"
 serde-saphyr = { version = "2", default-features = false, features = ["serialize"] }
@@ -38,7 +38,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
-pcilibs-rs = { version = "0.2.0", features = ["testfs"] }
+pcilibs-rs = { version = "0.2.1", features = ["testfs"] }
 serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
