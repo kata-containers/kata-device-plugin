@@ -40,10 +40,12 @@ Dockerfile. Push it to a registry the cluster pulls from.
 
 ## Usage
 
-The output of `fmclient -h`:
+The output of `fmclient -h`, with the usage line wrapped:
 
 ```text
-Usage: fmclient [OPTIONS] <-l|-a <ID>|-d <ID>|--get-nvlink-failed-devices|--list-unsupported-partitions|--activate-with-vfs <ID=BDFs>|--set-activated-list <IDS>|--publish>
+Usage: fmclient [OPTIONS] <-l|-a <ID>|-d <ID>|--get-nvlink-failed-devices|
+       --list-unsupported-partitions|--activate-with-vfs <ID=BDFs>|
+       --set-activated-list <IDS>|--activate-layout <WIDTHS>|--publish>
 
 Options:
   -l                                 List supported fabric partitions
@@ -55,6 +57,7 @@ Options:
   -u, --list-unsupported-partitions  List unsupported fabric partitions
       --activate-with-vfs <ID=BDFs>  Activate a partition with its SR-IOV VFs, as ID=DDDD:BB:DD.F,...
   -p, --set-activated-list <IDS>     Set activated partition list (comma-separated)
+      --activate-layout <WIDTHS>     Activate an eight-GPU partition layout
       --publish                      Publish the partition view to kata-device-plugin
       --unit <UNIT>                  The unit the plugin advertises: partition or gpu [default: partition]
   -o, --output <FMT>                 Output format [default: table] [possible values: table, json]
@@ -106,16 +109,36 @@ fmclient -t 60 -l
 fmclient -t 0 -l
 ```
 
+## Activate a partition layout
+
+In a Service VM on an eight-GPU system, use `--activate-layout` to select
+partition widths. Supported requests are `8`, `4,4`, `4,2,2`, `2,2,2,2`,
+and `1,1,1,1,1,1,1,1`. With eight single-GPU partitions published,
+each workload pod requests `nvidia.com/gpu: 1`.
+For example, activate one four-GPU partition and two two-GPU partitions:
+
+```sh
+fmclient --activate-layout 4,2,2 --publish
+```
+
+The client discovers a complete set of supported, non-overlapping partitions
+before activating any of them. It reuses compatible active partitions and
+refuses conflicting active partitions. If activation fails, the client
+attempts to deactivate the partitions it activated in that run and reports
+any rollback failures. The required `--publish` sends the view after the
+entire layout is active. If publishing fails, the layout stays active so
+publishing can be retried.
+
 ## Publishing the view to kata-device-plugin
 
 In shared NVSwitch mode the plugin on the host advertises each active
 partition as a schedulable unit. This client sends the partitions to the
 plugin in one gRPC call. The plugin keeps that view until the next call and
 deletes it when it allocates the fabric again. Every command that changes
-partitions (`-a`, `-d`, `--activate-with-vfs`, `--set-activated-list`)
-publishes the result when `KATA_FABRIC_VIEW_ENDPOINT` is set. `--publish`
-alone resends the current view. Added to a command that changes partitions,
-it makes a missing endpoint an error.
+partitions (`-a`, `-d`, `--activate-with-vfs`, `--set-activated-list`,
+`--activate-layout`) publishes the result when `KATA_FABRIC_VIEW_ENDPOINT`
+is set. `--publish` alone resends the current view. Added to a command that
+changes partitions, it makes a missing endpoint an error.
 
 The endpoint and the token are checked before Fabric Manager is contacted,
 so no partition changes when the check fails. Three cases are errors: a

@@ -8,6 +8,7 @@
 mod args;
 mod ffi;
 mod fm;
+mod layout;
 mod types;
 
 use std::error::Error;
@@ -92,6 +93,7 @@ fn run(
         Some(Operation::Deactivate(id)) => conn.deactivate_partition(id)?,
         Some(Operation::ActivateWithVfs(id, vfs)) => conn.activate_partition_with_vfs(id, vfs)?,
         Some(Operation::SetActivated(ids)) => conn.set_activated_partitions(&ids)?,
+        Some(Operation::ActivateLayout(layout)) => layout.activate(&conn)?,
         // --publish alone.
         None => {}
     }
