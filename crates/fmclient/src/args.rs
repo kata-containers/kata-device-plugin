@@ -13,6 +13,7 @@ use kata_fabric_api::grpc::Target;
 
 use crate::ffi;
 use crate::fm::{PartitionIds, VfList};
+use crate::layout::Layout;
 
 #[derive(Clone, ValueEnum)]
 pub enum OutputFormat {
@@ -93,6 +94,16 @@ pub struct Cli {
     )]
     set_activated: Option<PartitionIds>,
 
+    /// Activate a compatible eight-GPU partition layout at Service VM startup.
+    #[arg(
+        long,
+        value_name = "WIDTHS",
+        value_parser = crate::layout::parse,
+        groups = ["operation", "action"],
+        requires = "publish"
+    )]
+    activate_layout: Option<Layout>,
+
     /// Publish the partition view to kata-device-plugin.
     ///
     /// Every command that changes partitions publishes the result when the
@@ -129,6 +140,7 @@ pub enum Operation {
     Deactivate(u32),
     ActivateWithVfs(u32, VfList),
     SetActivated(PartitionIds),
+    ActivateLayout(Layout),
 }
 
 impl Operation {
@@ -139,7 +151,8 @@ impl Operation {
             Self::Activate(_)
             | Self::Deactivate(_)
             | Self::ActivateWithVfs(..)
-            | Self::SetActivated(_) => true,
+            | Self::SetActivated(_)
+            | Self::ActivateLayout(_) => true,
         }
     }
 }
@@ -181,6 +194,8 @@ impl Cli {
             Some(Operation::Deactivate(id))
         } else if let Some((id, vfs)) = &self.activate_with_vfs {
             Some(Operation::ActivateWithVfs(*id, vfs.clone()))
+        } else if let Some(layout) = self.activate_layout {
+            Some(Operation::ActivateLayout(layout))
         } else {
             self.set_activated.clone().map(Operation::SetActivated)
         }
@@ -320,6 +335,20 @@ mod tests {
         assert!(parse(&["-l", "-a", "3"]).is_err());
         assert!(parse(&["-l", "-u"]).is_err());
         assert!(parse(&["-p", "1", "--activate-with-vfs", "2=0000:1a:00.4"]).is_err());
+    }
+
+    #[test]
+    fn a_layout_requires_explicit_publishing_and_excludes_other_operations() {
+        let args = ["--activate-layout", "4,2,2", "--publish"];
+        let cli = parse(&args).unwrap();
+        assert_eq!(
+            cli.operation(),
+            Some(Operation::ActivateLayout(Layout(&[4, 2, 2])))
+        );
+        assert_eq!(cli.publishes(), Publish::Required);
+        assert!(parse(&args[..2]).is_err());
+        assert!(parse(&["--activate-layout", "8,8", "--publish"]).is_err());
+        assert!(parse(&["--activate-layout", "8", "--publish", "-l"]).is_err());
     }
 
     #[test]
