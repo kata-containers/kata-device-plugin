@@ -127,7 +127,7 @@ and pin it with `--version`, which is also the only way to get a
 pre-release such as `0.2.0-rc.0` since Helm skips those otherwise:
 
 ```sh
-VERSION=0.2.0
+VERSION=0.3.0
 helm install kata-device-plugin \
   oci://ghcr.io/kata-containers/kata-device-plugin-charts/kata-device-plugin \
   --version "${VERSION}" -n kube-system
